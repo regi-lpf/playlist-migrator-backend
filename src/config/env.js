@@ -6,8 +6,6 @@ export const REQUIRED_ENV_VARS = [
   'GOOGLE_CLIENT_ID',
   'GOOGLE_CLIENT_SECRET',
   'GOOGLE_REDIRECT_URI',
-  'CLIENT_ID',
-  'CLIENT_SECRET',
   'DATABASE_URL',
   'REDIS_URL',
   'TOKEN_ENCRYPTION_KEY'
@@ -53,8 +51,6 @@ export function getEnvConfig(rawEnv = process.env) {
     googleClientId: rawEnv.GOOGLE_CLIENT_ID,
     googleClientSecret: rawEnv.GOOGLE_CLIENT_SECRET,
     googleRedirectUri: rawEnv.GOOGLE_REDIRECT_URI,
-    spotifyClientId: rawEnv.CLIENT_ID,
-    spotifyClientSecret: rawEnv.CLIENT_SECRET,
     frontendUrl,
     allowedOrigins,
     databaseUrl: rawEnv.DATABASE_URL,

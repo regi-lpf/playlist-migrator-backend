@@ -10,7 +10,7 @@
 
 ## Architecture
 
-- **API Server (`Express`, `server.js`)**: Handles Google/YouTube OAuth 2.0 via `POST /auth/exchange` (`Authorization: Bearer` encrypted session tokens) with `HttpOnly` cookie fallback, validates Spotify/YouTube playlist URLs, fetches Spotify tracks, encrypts the user's YouTube OAuth refresh token with AES-256-GCM (`src/services/crypto.js`), persists the job and track rows in PostgreSQL, and enqueues a job in BullMQ (`202 Accepted`).
+- **API Server (`Express`, `server.js`)**: Handles Google/YouTube OAuth 2.0 via `POST /auth/exchange` (`Authorization: Bearer` encrypted session tokens) with `HttpOnly` cookie fallback, validates Spotify/YouTube playlist URLs, extracts public Spotify playlist names and tracks via `@regi_lpf/s2y-spotify` embed SSR (rejecting empty playlists with `422`), encrypts the user's YouTube OAuth refresh token with AES-256-GCM (`src/services/crypto.js`), persists the job and track rows in PostgreSQL, and enqueues a job in BullMQ (`202 Accepted`).
 - **Persistence (`Drizzle ORM` + `PostgreSQL` / `Neon`)**: Stores `migration_jobs` and `migration_tracks` (`src/db/schema.js`, `src/db/jobsRepository.js`) so job progress, playlist IDs, failed tracks, and `paused_quota` resume timestamps survive restarts. Encrypted refresh tokens are wiped on job completion or failure.
 - **Queue & Resumable Worker (`BullMQ` + `IORedis` / `Upstash`, `src/queue/migrationQueue.js`, `src/worker.js`)**:
   - Processes pending tracks in batches of 50.
@@ -42,8 +42,6 @@
 | `GOOGLE_CLIENT_ID` | Yes | — | Google OAuth 2.0 client ID |
 | `GOOGLE_CLIENT_SECRET` | Yes | — | Google OAuth 2.0 client secret |
 | `GOOGLE_REDIRECT_URI` | Yes | — | OAuth callback URL (e.g. `http://localhost:3000/oauth2callback`) |
-| `CLIENT_ID` | Yes | — | Spotify Web API client ID |
-| `CLIENT_SECRET` | Yes | — | Spotify Web API client secret |
 | `DATABASE_URL` | Yes | — | PostgreSQL connection string (SSL auto-enabled for `neon.tech` or `sslmode=require`) |
 | `REDIS_URL` | Yes | — | Redis connection string (`rediss://...` automatically enables TLS for Upstash) |
 | `TOKEN_ENCRYPTION_KEY` | Yes | — | 64-char hex or 32-byte base64 key for AES-256-GCM token encryption |
@@ -58,7 +56,7 @@
    ```bash
    docker-compose up -d
    ```
-2. Configure `.env` with `DATABASE_URL=postgresql://s2y:s2y_dev_password@localhost:5432/s2y`, `REDIS_URL=redis://localhost:6379`, OAuth/Spotify credentials, and a 32-byte `TOKEN_ENCRYPTION_KEY` (e.g. `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`).
+2. Configure `.env` with `DATABASE_URL=postgresql://s2y:s2y_dev_password@localhost:5432/s2y`, `REDIS_URL=redis://localhost:6379`, Google OAuth credentials, and a 32-byte `TOKEN_ENCRYPTION_KEY` (e.g. `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`).
 3. Install dependencies and apply Drizzle migrations:
    ```bash
    npm install
@@ -73,6 +71,13 @@
    npm run check
    npm test
    ```
+
+---
+
+## Spotify Policy & Known Limitations
+
+- **Why `@regi_lpf/s2y-spotify` replaced the Spotify Web API**: Spotify removed free-tier Developer Mode apps and now requires an active Spotify Premium subscription for app owners to use official Web API credentials. To keep S2Y working without requiring paid Spotify Developer credentials (`CLIENT_ID` / `CLIENT_SECRET`), the backend extracts playlist metadata via `@regi_lpf/s2y-spotify` using Spotify's public embed SSR HTML.
+- **Public playlists only, up to 100 tracks**: The embed SSR endpoint only exposes **public playlists** and caps tracks at **up to 100 tracks per playlist**. This is a deliberate engineering trade-off to stay reliable and avoid fragile unofficial GraphQL/TOTP scraping.
 
 ---
 

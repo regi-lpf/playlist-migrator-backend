@@ -4,9 +4,7 @@ import http from 'node:http';
 import { getEnvConfig, validateEnv } from '../src/config/env.js';
 import {
   parseSpotifyPlaylistId,
-  getSpotifyToken,
-  getSpotifyPlaylistName,
-  getSpotifyTracks
+  getSpotifyPlaylist
 } from '../src/services/spotify.js';
 import {
   parseYouTubePlaylistId,
@@ -31,8 +29,8 @@ function startTestServer(app) {
 
 test('validateEnv throws listing all missing keys and passes when all required vars exist', () => {
   assert.throws(
-    () => validateEnv({ GOOGLE_CLIENT_ID: 'gid', CLIENT_ID: 'cid' }),
-    /Missing required environment variables: GOOGLE_CLIENT_SECRET, GOOGLE_REDIRECT_URI, CLIENT_SECRET, DATABASE_URL, REDIS_URL, TOKEN_ENCRYPTION_KEY/
+    () => validateEnv({ GOOGLE_CLIENT_ID: 'gid' }),
+    /Missing required environment variables: GOOGLE_CLIENT_SECRET, GOOGLE_REDIRECT_URI, DATABASE_URL, REDIS_URL, TOKEN_ENCRYPTION_KEY/
   );
 
   assert.doesNotThrow(() =>
@@ -40,8 +38,6 @@ test('validateEnv throws listing all missing keys and passes when all required v
       GOOGLE_CLIENT_ID: 'gid',
       GOOGLE_CLIENT_SECRET: 'gsec',
       GOOGLE_REDIRECT_URI: 'http://localhost:3000/oauth2callback',
-      CLIENT_ID: 'sid',
-      CLIENT_SECRET: 'ssec',
       DATABASE_URL: 'postgresql://s2y:s2y_dev_password@localhost:5432/s2y',
       REDIS_URL: 'redis://localhost:6379',
       TOKEN_ENCRYPTION_KEY: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
@@ -62,8 +58,6 @@ test('getEnvConfig returns defaults and overrides', () => {
     GOOGLE_CLIENT_ID: 'gid',
     GOOGLE_CLIENT_SECRET: 'gsec',
     GOOGLE_REDIRECT_URI: 'http://localhost:8080/oauth2callback',
-    CLIENT_ID: 'sid',
-    CLIENT_SECRET: 'ssec',
     DATABASE_URL: 'postgresql://user:pass@localhost:5432/db',
     REDIS_URL: 'rediss://default:pass@upstash.io:6379',
     TOKEN_ENCRYPTION_KEY: 'secret-key',
@@ -72,7 +66,8 @@ test('getEnvConfig returns defaults and overrides', () => {
   });
   assert.equal(custom.port, 8080);
   assert.equal(custom.frontendUrl, 'http://localhost:5173');
-  assert.equal(custom.spotifyClientId, 'sid');
+  assert.equal('spotifyClientId' in custom, false);
+  assert.equal('spotifyClientSecret' in custom, false);
   assert.equal(custom.databaseUrl, 'postgresql://user:pass@localhost:5432/db');
   assert.equal(custom.redisUrl, 'rediss://default:pass@upstash.io:6379');
   assert.equal(custom.tokenEncryptionKey, 'secret-key');
@@ -80,63 +75,55 @@ test('getEnvConfig returns defaults and overrides', () => {
   assert.equal(custom.dailyQuotaLimit, 8000);
 });
 
-test('spotify service parses IDs, fetches token/name, paginates, and filters null/local tracks', async () => {
+test('spotify service parses IDs and extracts playlist name and tracks from __NEXT_DATA__ embed HTML', async () => {
+  assert.equal(
+    parseSpotifyPlaylistId('https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M'),
+    '37i9dQZF1DXcBWIGoYBM5M'
+  );
   assert.equal(
     parseSpotifyPlaylistId('https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc'),
     '37i9dQZF1DXcBWIGoYBM5M'
   );
+  assert.equal(
+    parseSpotifyPlaylistId('spotify:playlist:37i9dQZF1DXcBWIGoYBM5M'),
+    '37i9dQZF1DXcBWIGoYBM5M'
+  );
   assert.equal(parseSpotifyPlaylistId('https://open.spotify.com/album/123'), null);
 
-  const mockTokenFetch = async (url, init) => {
-    assert.equal(url, 'https://accounts.spotify.com/api/token');
-    assert.equal(init.method, 'POST');
-    return {
-      ok: true,
-      json: async () => ({ access_token: 'sp_tok' })
-    };
+  const nextData = {
+    props: {
+      pageProps: {
+        state: {
+          data: {
+            entity: {
+              name: 'Roadtrip Mix',
+              trackList: [
+                { title: 'Song A', subtitle: 'Artist A', duration: 180000 },
+                { title: 'Song B', subtitle: 'Artist B', duration: null }
+              ]
+            }
+          }
+        }
+      }
+    }
   };
-  assert.equal(await getSpotifyToken('id', 'sec', mockTokenFetch), 'sp_tok');
+  const embedHtml = `<!doctype html><html><body><script id="__NEXT_DATA__" type="application/json">${JSON.stringify(nextData)}</script></body></html>`;
 
-  const mockNameFetch = async () => ({
-    ok: true,
-    json: async () => ({ name: 'Roadtrip Mix' })
+  const playlist = await getSpotifyPlaylist('37i9dQZF1DXcBWIGoYBM5M', {
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      text: async () => embedHtml
+    })
   });
-  assert.equal(await getSpotifyPlaylistName('sp_tok', 'pl1', mockNameFetch), 'Roadtrip Mix');
 
-  const pages = new Map([
-    [
-      'https://api.spotify.com/v1/playlists/pl1/tracks',
-      {
-        ok: true,
-        json: async () => ({
-          items: [
-            { track: null },
-            { track: { name: 'Local Song', is_local: true, artists: [{ name: 'Local' }], duration_ms: 1000 } },
-            { track: { name: 'Song A', is_local: false, artists: [{ name: 'Artist A' }], duration_ms: 180000 } }
-          ],
-          next: 'https://api.spotify.com/v1/playlists/pl1/tracks?offset=100'
-        })
-      }
-    ],
-    [
-      'https://api.spotify.com/v1/playlists/pl1/tracks?offset=100',
-      {
-        ok: true,
-        json: async () => ({
-          items: [
-            { track: { name: 'Song B', is_local: false, artists: [], duration_ms: undefined } }
-          ],
-          next: null
-        })
-      }
+  assert.deepEqual(playlist, {
+    name: 'Roadtrip Mix',
+    tracks: [
+      { track: 'Song A', artist: 'Artist A', durationMs: 180000 },
+      { track: 'Song B', artist: 'Artist B', durationMs: null }
     ]
-  ]);
-
-  const tracks = await getSpotifyTracks('sp_tok', 'pl1', async (url) => pages.get(url));
-  assert.deepEqual(tracks, [
-    { track: 'Song A', artist: 'Artist A', durationMs: 180000 },
-    { track: 'Song B', artist: '', durationMs: null }
-  ]);
+  });
 });
 
 test('youtube service parses playlist IDs and retries 409 errors only', async () => {
@@ -241,8 +228,6 @@ test('auth routes handle check-auth and oauth2callback safely', async () => {
     config: {
       port: 0,
       frontendUrl: 'https://frontend.example',
-      spotifyClientId: 'sid',
-      spotifyClientSecret: 'ssec',
       tokenEncryptionKey: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
     },
     createOAuthClientFn: () => ({
@@ -317,8 +302,6 @@ test('migrate route validates URLs and enqueues async migration job returning 20
     config: {
       port: 0,
       frontendUrl: 'https://frontend.example',
-      spotifyClientId: 'sid',
-      spotifyClientSecret: 'ssec',
       tokenEncryptionKey: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
     },
     jobsRepo: {
@@ -335,12 +318,13 @@ test('migrate route validates URLs and enqueues async migration job returning 20
     },
     createYouTubeClient: () => ({ mocked: true }),
     getAuthenticatedUserId: async () => 'channel_1',
-    getSpotifyToken: async () => 'sp_tok',
-    getSpotifyPlaylistName: async () => 'My Migrated Playlist',
-    getSpotifyTracks: async () => [
-      { artist: 'Artist 1', track: 'Track 1', durationMs: 120000 },
-      { artist: 'Missing', track: 'Song', durationMs: 100000 }
-    ]
+    getSpotifyPlaylist: async () => ({
+      name: 'My Migrated Playlist',
+      tracks: [
+        { artist: 'Artist 1', track: 'Track 1', durationMs: 120000 },
+        { artist: 'Missing', track: 'Song', durationMs: 100000 }
+      ]
+    })
   });
 
   const server = await startTestServer(app);
@@ -381,59 +365,31 @@ test('migrate route validates URLs and enqueues async migration job returning 20
   }
 });
 
-test('spotify service handles non-JSON 502 responses without SyntaxError and attaches AbortSignal', async () => {
-  let capturedSignal = null;
-  const nonJson502Fetch = async (_url, init) => {
-    capturedSignal = init?.signal;
-    return {
-      ok: false,
-      status: 502,
-      json: async () => {
-        throw new SyntaxError('Unexpected token < in JSON');
-      }
-    };
-  };
-
-  await assert.rejects(
-    () => getSpotifyToken('id', 'sec', nonJson502Fetch),
-    (err) => {
-      assert.equal(err instanceof SyntaxError, false);
-      assert.equal(err.status, 502);
-      assert.match(err.message, /Failed to fetch Spotify token \(HTTP 502\)/);
-      return true;
-    }
-  );
-  assert.ok(capturedSignal instanceof AbortSignal);
-
-  await assert.rejects(
-    () => getSpotifyPlaylistName('sp_tok', 'pl1', nonJson502Fetch),
-    (err) => err.status === 502 && !(err instanceof SyntaxError)
-  );
-
-  await assert.rejects(
-    () => getSpotifyTracks('sp_tok', 'pl1', nonJson502Fetch),
-    (err) => err.status === 502 && !(err instanceof SyntaxError)
-  );
-
-  const okEmptyJsonFetch = async () => ({
-    ok: true,
-    status: 200,
+test('spotify service propagates 502 and 404 statuses without SyntaxError on non-JSON responses', async () => {
+  const nonJsonErrorFetch = (status) => async () => ({
+    ok: false,
+    status,
+    text: async () => `<html>Error ${status}</html>`,
     json: async () => {
-      throw new SyntaxError('Unexpected end of JSON input');
+      throw new SyntaxError('Unexpected token < in JSON');
     }
   });
+
   await assert.rejects(
-    () => getSpotifyToken('id', 'sec', okEmptyJsonFetch),
-    (err) => !(err instanceof SyntaxError) && /Invalid JSON response/.test(err.message)
+    () => getSpotifyPlaylist('37i9dQZF1DXcBWIGoYBM5M', { fetchImpl: nonJsonErrorFetch(502) }),
+    (err) => err.status === 502 && !(err instanceof SyntaxError)
+  );
+
+  await assert.rejects(
+    () => getSpotifyPlaylist('37i9dQZF1DXcBWIGoYBM5M', { fetchImpl: nonJsonErrorFetch(404) }),
+    (err) => err.status === 404 && !(err instanceof SyntaxError)
   );
 });
 
-test('migrate route maps YouTube auth, Spotify 404/429, and sanitizes unexpected DB 500 errors', async () => {
+test('migrate route maps YouTube auth, Spotify 404/403/429/422, and sanitizes unexpected DB 500 errors', async () => {
   const baseConfig = {
     port: 0,
     frontendUrl: 'https://frontend.example',
-    spotifyClientId: 'sid',
-    spotifyClientSecret: 'ssec',
     tokenEncryptionKey: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
   };
 
@@ -447,9 +403,10 @@ test('migrate route maps YouTube auth, Spotify 404/429, and sanitizes unexpected
       },
       migrationQueue: { add: async () => {} },
       getAuthenticatedUserId: async () => 'channel_1',
-      getSpotifyToken: async () => 'sp_tok',
-      getSpotifyPlaylistName: async () => 'Playlist',
-      getSpotifyTracks: async () => [{ track: 'T1', artist: 'A1', durationMs: 1000 }],
+      getSpotifyPlaylist: async () => ({
+        name: 'Playlist',
+        tracks: [{ track: 'T1', artist: 'A1', durationMs: 1000 }]
+      }),
       ...deps
     });
     const server = await startTestServer(app);
@@ -491,7 +448,7 @@ test('migrate route maps YouTube auth, Spotify 404/429, and sanitizes unexpected
   assert.deepEqual(youtubeUpstream.body, { error: 'Could not verify YouTube channel' });
 
   const spotifyMissing = await makeRequest({
-    getSpotifyPlaylistName: async () => {
+    getSpotifyPlaylist: async () => {
       const err = new Error('Not found');
       err.status = 404;
       throw err;
@@ -501,7 +458,7 @@ test('migrate route maps YouTube auth, Spotify 404/429, and sanitizes unexpected
   assert.deepEqual(spotifyMissing.body, { error: 'Spotify playlist not found or is private' });
 
   const spotifyPrivate = await makeRequest({
-    getSpotifyTracks: async () => {
+    getSpotifyPlaylist: async () => {
       const err = new Error('Forbidden');
       err.status = 403;
       throw err;
@@ -511,7 +468,7 @@ test('migrate route maps YouTube auth, Spotify 404/429, and sanitizes unexpected
   assert.deepEqual(spotifyPrivate.body, { error: 'Spotify playlist not found or is private' });
 
   const spotifyRateLimit = await makeRequest({
-    getSpotifyTracks: async () => {
+    getSpotifyPlaylist: async () => {
       const err = new Error('Too Many Requests');
       err.status = 429;
       throw err;
@@ -519,8 +476,25 @@ test('migrate route maps YouTube auth, Spotify 404/429, and sanitizes unexpected
   });
   assert.equal(spotifyRateLimit.status, 503);
   assert.deepEqual(spotifyRateLimit.body, {
-    error: 'Spotify API rate limit reached. Please retry shortly.'
+    error: 'Spotify rate limit reached. Please retry shortly.'
   });
+
+  let createJobCalled = false;
+  const emptyPlaylist = await makeRequest({
+    getSpotifyPlaylist: async () => ({ name: 'Empty', tracks: [] }),
+    jobsRepo: {
+      findActiveJobForUser: async () => null,
+      createJobWithTracks: async () => {
+        createJobCalled = true;
+        return { id: 'job-empty', status: 'queued' };
+      }
+    }
+  });
+  assert.equal(emptyPlaylist.status, 422);
+  assert.deepEqual(emptyPlaylist.body, {
+    error: 'Spotify playlist has no playable tracks to migrate'
+  });
+  assert.equal(createJobCalled, false);
 
   const dbFailure = await makeRequest({
     jobsRepo: {

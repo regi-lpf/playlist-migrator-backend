@@ -156,8 +156,6 @@ test('POST /migrate/spotify-to-youtube enqueues job (202) and blocks concurrent 
   const app = createApp({
     config: {
       frontendUrl: 'https://frontend.example',
-      spotifyClientId: 'sid',
-      spotifyClientSecret: 'ssec',
       tokenEncryptionKey: TEST_KEY
     },
     jobsRepo: {
@@ -176,9 +174,10 @@ test('POST /migrate/spotify-to-youtube enqueues job (202) and blocks concurrent 
     },
     createYouTubeClient: () => ({}),
     getAuthenticatedUserId: async () => 'yt_user_1',
-    getSpotifyToken: async () => 'sp_tok',
-    getSpotifyPlaylistName: async () => 'Existing Target Playlist',
-    getSpotifyTracks: async () => [{ artist: 'A', track: 'T', durationMs: 200000 }]
+    getSpotifyPlaylist: async () => ({
+      name: 'Existing Target Playlist',
+      tracks: [{ artist: 'A', track: 'T', durationMs: 200000 }]
+    })
   });
 
   const server = await startTestServer(app);
@@ -595,8 +594,6 @@ test('POST /migrate/spotify-to-youtube rolls back with failJob on enqueue failur
   const app = createApp({
     config: {
       frontendUrl: 'https://frontend.example',
-      spotifyClientId: 'sid',
-      spotifyClientSecret: 'ssec',
       tokenEncryptionKey: TEST_KEY
     },
     jobsRepo: {
@@ -622,9 +619,10 @@ test('POST /migrate/spotify-to-youtube rolls back with failJob on enqueue failur
     },
     createYouTubeClient: () => ({}),
     getAuthenticatedUserId: async () => 'yt_user_1',
-    getSpotifyToken: async () => 'sp_tok',
-    getSpotifyPlaylistName: async () => 'Test Playlist',
-    getSpotifyTracks: async () => [{ artist: 'A', track: 'T', durationMs: 200000 }]
+    getSpotifyPlaylist: async () => ({
+      name: 'Test Playlist',
+      tracks: [{ artist: 'A', track: 'T', durationMs: 200000 }]
+    })
   });
 
   const server = await startTestServer(app);

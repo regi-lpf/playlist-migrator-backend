@@ -34,9 +34,10 @@ function createMockMigrateDeps({ createdJobs = [], enqueuedJobs = [] } = {}) {
     },
     createYouTubeClient: () => ({ mocked: true }),
     getAuthenticatedUserId: async () => 'channel_1',
-    getSpotifyToken: async () => 'sp_tok',
-    getSpotifyPlaylistName: async () => 'Bearer Mix',
-    getSpotifyTracks: async () => [{ artist: 'Artist 1', track: 'Track 1', durationMs: 120000 }]
+    getSpotifyPlaylist: async () => ({
+      name: 'Bearer Mix',
+      tracks: [{ artist: 'Artist 1', track: 'Track 1', durationMs: 120000 }]
+    })
   };
 }
 
@@ -49,8 +50,6 @@ test('zero-cookie cross-site handoff and Bearer auth flow works end-to-end', asy
     config: {
       port: 0,
       frontendUrl: 'https://regi-lpf-s2y.vercel.app',
-      spotifyClientId: 'sid',
-      spotifyClientSecret: 'ssec',
       tokenEncryptionKey: TEST_KEY
     },
     createOAuthClientFn: () => ({
@@ -131,8 +130,6 @@ test('cookie attributes adapt between plain-HTTP local dev and TLS proxy HTTPS p
     config: {
       port: 0,
       frontendUrl: 'http://127.0.0.1:5500',
-      spotifyClientId: 'sid',
-      spotifyClientSecret: 'ssec',
       tokenEncryptionKey: TEST_KEY
     },
     createOAuthClientFn: () => ({
@@ -163,8 +160,6 @@ test('cookie attributes adapt between plain-HTTP local dev and TLS proxy HTTPS p
     config: {
       port: 0,
       frontendUrl: 'https://regi-lpf-s2y.vercel.app',
-      spotifyClientId: 'sid',
-      spotifyClientSecret: 'ssec',
       tokenEncryptionKey: TEST_KEY
     },
     createOAuthClientFn: () => ({
@@ -201,8 +196,6 @@ test('cookie-only refresh-token session passes check-auth and migrate without ac
     config: {
       port: 0,
       frontendUrl: 'https://frontend.example',
-      spotifyClientId: 'sid',
-      spotifyClientSecret: 'ssec',
       tokenEncryptionKey: TEST_KEY
     },
     ...createMockMigrateDeps(),
@@ -256,8 +249,6 @@ test('oauth2callback returns 400 when Google OAuth does not return refresh_token
     config: {
       port: 0,
       frontendUrl: 'https://frontend.example',
-      spotifyClientId: 'sid',
-      spotifyClientSecret: 'ssec',
       tokenEncryptionKey: TEST_KEY
     },
     createOAuthClientFn: () => ({
