@@ -10,9 +10,11 @@ import {
 } from '../src/services/spotify.js';
 import {
   parseYouTubePlaylistId,
+  sanitizePlaylistTitle,
+  createYouTubePlaylist,
   insertVideo
 } from '../src/services/youtube.js';
-import { createApp } from '../server.js';
+import { createApp, createShutdownHandler } from '../server.js';
 
 function startTestServer(app) {
   return new Promise((resolve) => {
@@ -177,6 +179,63 @@ test('youtube service parses playlist IDs and retries 409 errors only', async ()
   await assert.rejects(() => insertVideo(fatalYoutube, 'PL1', 'VID1', 5, async () => { }), /Quota Exceeded/);
 });
 
+test('sanitizePlaylistTitle cleans titles and createYouTubePlaylist applies it; insertVideo retries 503 and response.status 409', async () => {
+  assert.equal(sanitizePlaylistTitle('<3 Mix >'), '3 Mix');
+  assert.equal(sanitizePlaylistTitle(''), 'Migrated Spotify Playlist');
+  assert.equal(sanitizePlaylistTitle('  <>\r\n\t '), 'Migrated Spotify Playlist');
+  assert.equal(sanitizePlaylistTitle('Road\r\n\tTrip'), 'Road Trip');
+
+  const longTitle = 'x'.repeat(180);
+  const sanitizedLong = sanitizePlaylistTitle(longTitle);
+  assert.equal(sanitizedLong.length, 150);
+  assert.equal(sanitizedLong, 'x'.repeat(150));
+
+  let capturedTitle = null;
+  const createdId = await createYouTubePlaylist(
+    {
+      playlists: {
+        insert: async ({ requestBody }) => {
+          capturedTitle = requestBody.snippet.title;
+          return { data: { id: 'PL_SANITIZED' } };
+        }
+      }
+    },
+    '<3 Mix >'
+  );
+  assert.equal(createdId, 'PL_SANITIZED');
+  assert.equal(capturedTitle, '3 Mix');
+
+  let attempts = 0;
+  const retryDelays = [];
+  await insertVideo(
+    {
+      playlistItems: {
+        insert: async () => {
+          attempts += 1;
+          if (attempts === 1) {
+            const err = new Error('Service Unavailable');
+            err.status = 503;
+            throw err;
+          }
+          if (attempts === 2) {
+            const err = new Error('Conflict');
+            err.response = { status: 409 };
+            throw err;
+          }
+        }
+      }
+    },
+    'PL1',
+    'VID1',
+    5,
+    async (ms) => {
+      retryDelays.push(ms);
+    }
+  );
+  assert.equal(attempts, 3);
+  assert.deepEqual(retryDelays, [1000, 1000]);
+});
+
 test('auth routes handle check-auth and oauth2callback safely', async () => {
   const app = createApp({
     config: {
@@ -320,4 +379,205 @@ test('migrate route validates URLs and enqueues async migration job returning 20
   } finally {
     await server.close();
   }
+});
+
+test('spotify service handles non-JSON 502 responses without SyntaxError and attaches AbortSignal', async () => {
+  let capturedSignal = null;
+  const nonJson502Fetch = async (_url, init) => {
+    capturedSignal = init?.signal;
+    return {
+      ok: false,
+      status: 502,
+      json: async () => {
+        throw new SyntaxError('Unexpected token < in JSON');
+      }
+    };
+  };
+
+  await assert.rejects(
+    () => getSpotifyToken('id', 'sec', nonJson502Fetch),
+    (err) => {
+      assert.equal(err instanceof SyntaxError, false);
+      assert.equal(err.status, 502);
+      assert.match(err.message, /Failed to fetch Spotify token \(HTTP 502\)/);
+      return true;
+    }
+  );
+  assert.ok(capturedSignal instanceof AbortSignal);
+
+  await assert.rejects(
+    () => getSpotifyPlaylistName('sp_tok', 'pl1', nonJson502Fetch),
+    (err) => err.status === 502 && !(err instanceof SyntaxError)
+  );
+
+  await assert.rejects(
+    () => getSpotifyTracks('sp_tok', 'pl1', nonJson502Fetch),
+    (err) => err.status === 502 && !(err instanceof SyntaxError)
+  );
+
+  const okEmptyJsonFetch = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => {
+      throw new SyntaxError('Unexpected end of JSON input');
+    }
+  });
+  await assert.rejects(
+    () => getSpotifyToken('id', 'sec', okEmptyJsonFetch),
+    (err) => !(err instanceof SyntaxError) && /Invalid JSON response/.test(err.message)
+  );
+});
+
+test('migrate route maps YouTube auth, Spotify 404/429, and sanitizes unexpected DB 500 errors', async () => {
+  const baseConfig = {
+    port: 0,
+    frontendUrl: 'https://frontend.example',
+    spotifyClientId: 'sid',
+    spotifyClientSecret: 'ssec',
+    tokenEncryptionKey: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+  };
+
+  const makeRequest = async (deps) => {
+    const app = createApp({
+      config: baseConfig,
+      createYouTubeClient: () => ({ mocked: true }),
+      jobsRepo: {
+        findActiveJobForUser: async () => null,
+        createJobWithTracks: async () => ({ id: 'job-1', status: 'queued' })
+      },
+      migrationQueue: { add: async () => {} },
+      getAuthenticatedUserId: async () => 'channel_1',
+      getSpotifyToken: async () => 'sp_tok',
+      getSpotifyPlaylistName: async () => 'Playlist',
+      getSpotifyTracks: async () => [{ track: 'T1', artist: 'A1', durationMs: 1000 }],
+      ...deps
+    });
+    const server = await startTestServer(app);
+    try {
+      const res = await fetch(`${server.baseUrl}/migrate/spotify-to-youtube`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: 'accessToken=at; refreshToken=rt'
+        },
+        body: JSON.stringify({
+          spotifyUrl: 'https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M'
+        })
+      });
+      return { status: res.status, body: await res.json() };
+    } finally {
+      await server.close();
+    }
+  };
+
+  const authExpired = await makeRequest({
+    getAuthenticatedUserId: async () => {
+      const err = new Error('invalid_grant');
+      err.status = 401;
+      throw err;
+    }
+  });
+  assert.equal(authExpired.status, 401);
+  assert.deepEqual(authExpired.body, {
+    error: 'YouTube authentication expired or invalid. Please sign in again.'
+  });
+
+  const youtubeUpstream = await makeRequest({
+    getAuthenticatedUserId: async () => {
+      throw new Error('ECONNRESET');
+    }
+  });
+  assert.equal(youtubeUpstream.status, 502);
+  assert.deepEqual(youtubeUpstream.body, { error: 'Could not verify YouTube channel' });
+
+  const spotifyMissing = await makeRequest({
+    getSpotifyPlaylistName: async () => {
+      const err = new Error('Not found');
+      err.status = 404;
+      throw err;
+    }
+  });
+  assert.equal(spotifyMissing.status, 404);
+  assert.deepEqual(spotifyMissing.body, { error: 'Spotify playlist not found or is private' });
+
+  const spotifyPrivate = await makeRequest({
+    getSpotifyTracks: async () => {
+      const err = new Error('Forbidden');
+      err.status = 403;
+      throw err;
+    }
+  });
+  assert.equal(spotifyPrivate.status, 404);
+  assert.deepEqual(spotifyPrivate.body, { error: 'Spotify playlist not found or is private' });
+
+  const spotifyRateLimit = await makeRequest({
+    getSpotifyTracks: async () => {
+      const err = new Error('Too Many Requests');
+      err.status = 429;
+      throw err;
+    }
+  });
+  assert.equal(spotifyRateLimit.status, 503);
+  assert.deepEqual(spotifyRateLimit.body, {
+    error: 'Spotify API rate limit reached. Please retry shortly.'
+  });
+
+  const dbFailure = await makeRequest({
+    jobsRepo: {
+      findActiveJobForUser: async () => null,
+      createJobWithTracks: async () => {
+        throw new Error('relation "migration_jobs" password authentication failed');
+      }
+    }
+  });
+  assert.equal(dbFailure.status, 500);
+  assert.deepEqual(dbFailure.body, { error: 'Failed to enqueue playlist migration' });
+});
+
+test('createShutdownHandler closes server, worker, queue, redis connections, and pool idempotently', async () => {
+  const calls = [];
+  const server = {
+    close(cb) {
+      calls.push('server');
+      cb();
+    }
+  };
+  const worker = {
+    close: async () => {
+      calls.push('worker');
+    }
+  };
+  const migrationQueue = {
+    close: async () => {
+      calls.push('queue');
+    }
+  };
+  const redis1 = {
+    quit: async () => {
+      calls.push('redis1');
+    }
+  };
+  const redis2 = {
+    quit: async () => {
+      calls.push('redis2');
+    }
+  };
+  const pool = {
+    end: async () => {
+      calls.push('pool');
+    }
+  };
+
+  const shutdown = createShutdownHandler({
+    server,
+    worker,
+    migrationQueue,
+    redisConnections: [redis1, redis2],
+    pool
+  });
+
+  await shutdown('SIGTERM');
+  await shutdown('SIGINT');
+
+  assert.deepEqual(calls, ['server', 'worker', 'queue', 'redis1', 'redis2', 'pool']);
 });

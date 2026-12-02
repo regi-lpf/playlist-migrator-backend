@@ -1,8 +1,8 @@
 # playlist-migrator-backend
 
-[![Vercel Deployment](https://img.shields.io/vercel/https/regilpf-s2y.vercel.app?style=for-the-badge&label=Frontend)](https://regi-lpf-s2y.vercel.app)
+[![Vercel Deployment](https://img.shields.io/vercel/https/regi-lpf-s2y.vercel.app?style=for-the-badge&label=Frontend)](https://regi-lpf-s2y.vercel.app)
 [![Render Deployment](https://img.shields.io/badge/Backend-Render-blue?style=for-the-badge)](https://playlist-migrator-backend.onrender.com)
-[![License](https://img.shields.io/github/license/regilpf/playlist-migrator-frontend?style=for-the-badge)](LICENSE)
+[![License](https://img.shields.io/github/license/regi-lpf/playlist-migrator-frontend?style=for-the-badge)](LICENSE)
 
 **Backend for the Spotify-to-YouTube playlist migrator (S2Y)** — an asynchronous, quota-aware Express API and BullMQ worker backed by PostgreSQL and Redis.
 
@@ -10,7 +10,7 @@
 
 ## Architecture
 
-- **API Server (`Express`, `server.js`)**: Handles Google/YouTube OAuth 2.0 cookies, validates Spotify/YouTube playlist URLs, fetches Spotify tracks, encrypts the user's YouTube OAuth refresh token with AES-256-GCM (`src/services/crypto.js`), persists the job and track rows in PostgreSQL, and enqueues a job in BullMQ (`202 Accepted`).
+- **API Server (`Express`, `server.js`)**: Handles Google/YouTube OAuth 2.0 via `POST /auth/exchange` (`Authorization: Bearer` encrypted session tokens) with `HttpOnly` cookie fallback, validates Spotify/YouTube playlist URLs, fetches Spotify tracks, encrypts the user's YouTube OAuth refresh token with AES-256-GCM (`src/services/crypto.js`), persists the job and track rows in PostgreSQL, and enqueues a job in BullMQ (`202 Accepted`).
 - **Persistence (`Drizzle ORM` + `PostgreSQL` / `Neon`)**: Stores `migration_jobs` and `migration_tracks` (`src/db/schema.js`, `src/db/jobsRepository.js`) so job progress, playlist IDs, failed tracks, and `paused_quota` resume timestamps survive restarts. Encrypted refresh tokens are wiped on job completion or failure.
 - **Queue & Resumable Worker (`BullMQ` + `IORedis` / `Upstash`, `src/queue/migrationQueue.js`, `src/worker.js`)**:
   - Processes pending tracks in batches of 50.
@@ -25,9 +25,10 @@
 |--------|------|-------------|
 | `GET` | `/health` | Health check (`200 { "status": "ok" }`) |
 | `GET` | `/auth/youtube` | Starts Google OAuth 2.0 consent flow |
-| `GET` | `/oauth2callback` | Sets `HttpOnly` `accessToken` / `refreshToken` cookies and redirects to `FRONTEND_URL` |
-| `GET` | `/check-auth` | Returns `200` if auth cookies exist, else `401` |
-| `POST` | `/migrate/spotify-to-youtube` | Persists and enqueues a migration job (`202` with `jobId`, or `429` if user already has an active job) |
+| `GET` | `/oauth2callback` | Sets `HttpOnly` `accessToken` / `refreshToken` cookies and redirects to `FRONTEND_URL` with a one-time handoff `#code=...` |
+| `POST` | `/auth/exchange` | Exchanges a one-time handoff `code` for an encrypted stateless `Authorization: Bearer` session token |
+| `GET` | `/check-auth` | Returns `200` if authenticated via `Authorization: Bearer` header or auth cookies, else `401` |
+| `POST` | `/migrate/spotify-to-youtube` | Accepts `Authorization: Bearer` or auth cookies; persists and enqueues a migration job (`202` with `jobId`, or `429` if user already has an active job) |
 | `GET` | `/jobs/:jobId` | Returns public job progress, `youtubePlaylistUrl`, `resumeAfter`, and `failedTracks` |
 
 ---

@@ -1,9 +1,32 @@
+const DEFAULT_PLAYLIST_TITLE = 'Migrated Spotify Playlist';
+const MAX_PLAYLIST_TITLE_LENGTH = 150;
+
 /**
  * Pause execution for the given number of milliseconds.
  * @param {number} ms
  */
 export function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Sanitize a playlist title for YouTube Data API v3 playlists.insert.
+ * @param {unknown} rawTitle
+ * @returns {string}
+ */
+export function sanitizePlaylistTitle(rawTitle) {
+  if (typeof rawTitle !== 'string') {
+    return DEFAULT_PLAYLIST_TITLE;
+  }
+
+  const cleaned = rawTitle
+    .replace(/[<>]/g, '')
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .trim()
+    .slice(0, MAX_PLAYLIST_TITLE_LENGTH)
+    .trim();
+
+  return cleaned || DEFAULT_PLAYLIST_TITLE;
 }
 
 /**
@@ -47,10 +70,11 @@ export async function createYouTubePlaylist(
   title,
   description = "Migrated with regi_lpf's S2Y"
 ) {
+  const safeTitle = sanitizePlaylistTitle(title);
   const newPlaylist = await youtube.playlists.insert({
     part: 'snippet,status',
     requestBody: {
-      snippet: { title, description },
+      snippet: { title: safeTitle, description },
       status: { privacyStatus: 'private' }
     }
   });
@@ -58,7 +82,7 @@ export async function createYouTubePlaylist(
 }
 
 /**
- * Insert a video into a YouTube playlist, retrying on HTTP 409 conflicts.
+ * Insert a video into a YouTube playlist, retrying on HTTP 409 and 5xx errors.
  * @param {import('googleapis').youtube_v3.Youtube} youtube
  * @param {string} playlistId
  * @param {string} videoId
@@ -80,8 +104,9 @@ export async function insertVideo(youtube, playlistId, videoId, retries = 5, del
       }
     });
   } catch (error) {
-    if (retries > 0 && error.code === 409) {
-      console.warn(`409 error on video ${videoId}, retrying in 1s...`);
+    const status = error?.code ?? error?.status ?? error?.response?.status;
+    if (retries > 0 && (status === 409 || (typeof status === 'number' && status >= 500 && status < 600))) {
+      console.warn(`${status} error on video ${videoId}, retrying in 1s...`);
       await delayFn(1000);
       return insertVideo(youtube, playlistId, videoId, retries - 1, delayFn);
     }
@@ -93,9 +118,10 @@ export async function insertVideo(youtube, playlistId, videoId, retries = 5, del
  * List all existing video IDs in a YouTube playlist by paginating playlistItems.list.
  * @param {import('googleapis').youtube_v3.Youtube} youtube
  * @param {string} playlistId
+ * @param {{ onPage?: () => Promise<void> | void }} [options]
  * @returns {Promise<Set<string>>}
  */
-export async function listPlaylistVideoIds(youtube, playlistId) {
+export async function listPlaylistVideoIds(youtube, playlistId, options = {}) {
   const videoIds = new Set();
   let pageToken;
 
@@ -106,6 +132,8 @@ export async function listPlaylistVideoIds(youtube, playlistId) {
       maxResults: 50,
       ...(pageToken ? { pageToken } : {})
     });
+
+    await options.onPage?.();
 
     const items = response.data?.items || [];
     for (const item of items) {

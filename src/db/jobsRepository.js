@@ -120,7 +120,8 @@ export function createJobsRepository(db) {
           insertedCount: migrationJobs.insertedCount,
           failedCount: migrationJobs.failedCount,
           youtubePlaylistId: migrationJobs.youtubePlaylistId,
-          resumeAfter: migrationJobs.resumeAfter
+          resumeAfter: migrationJobs.resumeAfter,
+          errorMessage: migrationJobs.errorMessage
         })
         .from(migrationJobs)
         .where(eq(migrationJobs.id, jobId))
@@ -158,6 +159,7 @@ export function createJobsRepository(db) {
           ? `https://www.youtube.com/playlist?list=${job.youtubePlaylistId}`
           : null,
         resumeAfter: job.resumeAfter ?? null,
+        errorMessage: job.errorMessage ?? null,
         failedTracks
       };
     },
@@ -166,7 +168,10 @@ export function createJobsRepository(db) {
      * Transition a job to running status.
      */
     async setJobRunning(jobId) {
-      return updateJobFields(db, jobId, { status: 'running' });
+      return updateJobFields(db, jobId, {
+        status: 'running',
+        errorMessage: null
+      });
     },
 
     /**
@@ -249,6 +254,7 @@ export function createJobsRepository(db) {
     async completeJob(jobId) {
       return updateJobFields(db, jobId, {
         status: 'completed',
+        errorMessage: null,
         encryptedRefreshToken: null,
         resumeAfter: null
       });
@@ -257,9 +263,10 @@ export function createJobsRepository(db) {
     /**
      * Mark a job failed and clear sensitive or transient scheduling fields.
      */
-    async failJob(jobId) {
+    async failJob(jobId, errorMessage = null) {
       return updateJobFields(db, jobId, {
         status: 'failed',
+        errorMessage,
         encryptedRefreshToken: null,
         resumeAfter: null
       });
