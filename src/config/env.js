@@ -9,6 +9,7 @@ export const REQUIRED_ENV_VARS = [
   'CLIENT_ID',
   'CLIENT_SECRET',
   'DATABASE_URL',
+  'REDIS_URL',
   'TOKEN_ENCRYPTION_KEY'
 ];
 
@@ -37,6 +38,9 @@ export function getEnvConfig(rawEnv = process.env) {
     spotifyClientSecret: rawEnv.CLIENT_SECRET,
     frontendUrl: rawEnv.FRONTEND_URL || 'https://regilpf-s2y.vercel.app',
     databaseUrl: rawEnv.DATABASE_URL,
-    tokenEncryptionKey: rawEnv.TOKEN_ENCRYPTION_KEY
+    redisUrl: rawEnv.REDIS_URL,
+    tokenEncryptionKey: rawEnv.TOKEN_ENCRYPTION_KEY,
+    runWorker: rawEnv.RUN_WORKER !== 'false',
+    dailyQuotaLimit: Number(rawEnv.YOUTUBE_DAILY_QUOTA_LIMIT) || 9500
   };
 }
