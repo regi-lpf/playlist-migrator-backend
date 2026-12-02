@@ -1,4 +1,39 @@
-import fetch from 'node-fetch';
+/**
+ * Fetch JSON from a Spotify API endpoint with timeout and non-JSON error safety.
+ * @param {string} url
+ * @param {RequestInit} init
+ * @param {typeof fetch} fetchImpl
+ * @param {string} fallbackMsg
+ */
+async function fetchSpotifyJson(url, init, fetchImpl, fallbackMsg) {
+  const res = await fetchImpl(url, {
+    ...init,
+    signal: init?.signal || AbortSignal.timeout(10000)
+  });
+
+  let data = null;
+  try {
+    data = await res.json();
+  } catch {
+    data = null;
+  }
+
+  if (!res.ok) {
+    const err = new Error(
+      data?.error_description || data?.error?.message || `${fallbackMsg} (HTTP ${res.status})`
+    );
+    err.status = res.status;
+    throw err;
+  }
+
+  if (!data) {
+    const err = new Error(`${fallbackMsg} (Invalid JSON response)`);
+    err.status = res.status;
+    throw err;
+  }
+
+  return data;
+}
 
 /**
  * Extract the Spotify playlist ID from a Spotify playlist URL.
@@ -17,18 +52,21 @@ export function parseSpotifyPlaylistId(spotifyUrl) {
  * @param {string} clientSecret
  * @param {typeof fetch} [fetchImpl]
  */
-export async function getSpotifyToken(clientId, clientSecret, fetchImpl = fetch) {
+export async function getSpotifyToken(clientId, clientSecret, fetchImpl = globalThis.fetch) {
   const credentials = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
-  const res = await fetchImpl('https://accounts.spotify.com/api/token', {
-    method: 'POST',
-    headers: {
-      Authorization: `Basic ${credentials}`,
-      'Content-Type': 'application/x-www-form-urlencoded'
+  const data = await fetchSpotifyJson(
+    'https://accounts.spotify.com/api/token',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${credentials}`,
+        'Content-Type': 'application/x-www-form-urlencoded'
+      },
+      body: 'grant_type=client_credentials'
     },
-    body: 'grant_type=client_credentials'
-  });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error_description || 'Failed to fetch Spotify token');
+    fetchImpl,
+    'Failed to fetch Spotify token'
+  );
   return data.access_token;
 }
 
@@ -38,12 +76,15 @@ export async function getSpotifyToken(clientId, clientSecret, fetchImpl = fetch)
  * @param {string} playlistId
  * @param {typeof fetch} [fetchImpl]
  */
-export async function getSpotifyPlaylistName(token, playlistId, fetchImpl = fetch) {
-  const res = await fetchImpl(`https://api.spotify.com/v1/playlists/${playlistId}`, {
-    headers: { Authorization: `Bearer ${token}` }
-  });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error?.message || 'Failed to fetch playlist details');
+export async function getSpotifyPlaylistName(token, playlistId, fetchImpl = globalThis.fetch) {
+  const data = await fetchSpotifyJson(
+    `https://api.spotify.com/v1/playlists/${playlistId}`,
+    {
+      headers: { Authorization: `Bearer ${token}` }
+    },
+    fetchImpl,
+    'Failed to fetch playlist details'
+  );
   return data.name.toString();
 }
 
@@ -53,16 +94,19 @@ export async function getSpotifyPlaylistName(token, playlistId, fetchImpl = fetc
  * @param {string} playlistId
  * @param {typeof fetch} [fetchImpl]
  */
-export async function getSpotifyTracks(token, playlistId, fetchImpl = fetch) {
+export async function getSpotifyTracks(token, playlistId, fetchImpl = globalThis.fetch) {
   let url = `https://api.spotify.com/v1/playlists/${playlistId}/tracks`;
   let tracks = [];
 
   while (url) {
-    const res = await fetchImpl(url, {
-      headers: { Authorization: `Bearer ${token}` }
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error?.message || 'Failed to fetch tracks');
+    const data = await fetchSpotifyJson(
+      url,
+      {
+        headers: { Authorization: `Bearer ${token}` }
+      },
+      fetchImpl,
+      'Failed to fetch tracks'
+    );
     tracks = tracks.concat(data.items || []);
     url = data.next;
   }

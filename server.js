@@ -7,7 +7,8 @@ import { getEnvConfig, validateEnv } from './src/config/env.js';
 import { createDb } from './src/db/index.js';
 import { createJobsRepository } from './src/db/jobsRepository.js';
 import { createRedisConnection, createMigrationQueue } from './src/queue/migrationQueue.js';
-import { startMigrationWorker } from './src/worker.js';
+import { startMigrationWorker, createShutdownHandler } from './src/worker.js';
+export { createShutdownHandler };
 import { createHealthRouter } from './src/routes/health.js';
 import { createAuthRouter } from './src/routes/auth.js';
 import { createMigrateRouter } from './src/routes/migrate.js';
@@ -40,7 +41,7 @@ export function createApp(deps = {}) {
     },
     credentials: true
   }));
-  app.use(express.json());
+  app.use(express.json({ limit: '16kb' }));
 
   app.use(createHealthRouter());
   app.use(createAuthRouter({ ...deps, config }));
@@ -62,9 +63,11 @@ if (isMain) {
 
   const app = createApp({ config, pool, db, jobsRepo, migrationQueue, redis: redisConnection });
 
+  let worker = null;
+  let workerConnection = null;
   if (config.runWorker) {
-    const workerConnection = createRedisConnection(config.redisUrl);
-    startMigrationWorker({
+    workerConnection = createRedisConnection(config.redisUrl);
+    worker = startMigrationWorker({
       config,
       jobsRepo,
       migrationQueue,
@@ -73,7 +76,27 @@ if (isMain) {
     });
   }
 
-  app.listen(config.port, () => {
+  const server = app.listen(config.port, () => {
     console.log(`Servidor rodando em ${config.port}`);
   });
+
+  const shutdown = createShutdownHandler({
+    server,
+    worker,
+    migrationQueue,
+    redisConnections: [redisConnection, workerConnection].filter(Boolean),
+    pool
+  });
+
+  for (const signal of ['SIGTERM', 'SIGINT']) {
+    process.on(signal, () => {
+      shutdown(signal).then(
+        () => process.exit(0),
+        (err) => {
+          console.error(`Error during ${signal} shutdown:`, err);
+          process.exit(1);
+        }
+      );
+    });
+  }
 }

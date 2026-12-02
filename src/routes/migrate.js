@@ -67,7 +67,18 @@ export function createMigrateRouter({
     try {
       userId = await getAuthenticatedUserIdFn(youtube);
     } catch (err) {
-      return res.status(500).json({ error: 'Could not retrieve user ID', details: err.message });
+      const status = err?.status ?? err?.code ?? err?.response?.status;
+      if (
+        status === 401 ||
+        status === 403 ||
+        /invalid_grant|unauthorized|invalid credentials/i.test(String(err?.message || ''))
+      ) {
+        return res.status(401).json({
+          error: 'YouTube authentication expired or invalid. Please sign in again.'
+        });
+      }
+      console.error('Error retrieving authenticated YouTube user ID:', err);
+      return res.status(502).json({ error: 'Could not verify YouTube channel' });
     }
 
     try {
@@ -79,14 +90,27 @@ export function createMigrateRouter({
         });
       }
 
-      const spotifyToken = await getSpotifyTokenFn(
-        config.spotifyClientId,
-        config.spotifyClientSecret
-      );
-      const [playlistName, tracks] = await Promise.all([
-        getSpotifyPlaylistNameFn(spotifyToken, playlistId),
-        getSpotifyTracksFn(spotifyToken, playlistId)
-      ]);
+      let playlistName;
+      let tracks;
+      try {
+        const spotifyToken = await getSpotifyTokenFn(
+          config.spotifyClientId,
+          config.spotifyClientSecret
+        );
+        [playlistName, tracks] = await Promise.all([
+          getSpotifyPlaylistNameFn(spotifyToken, playlistId),
+          getSpotifyTracksFn(spotifyToken, playlistId)
+        ]);
+      } catch (spotifyError) {
+        const spotifyStatus = spotifyError?.status ?? spotifyError?.response?.status;
+        if (spotifyStatus === 404 || spotifyStatus === 403) {
+          return res.status(404).json({ error: 'Spotify playlist not found or is private' });
+        }
+        if (spotifyStatus === 429) {
+          return res.status(503).json({ error: 'Spotify API rate limit reached. Please retry shortly.' });
+        }
+        throw spotifyError;
+      }
 
       const encryptedRefreshToken = encryptTokenFn(
         auth.refreshToken,
@@ -128,10 +152,7 @@ export function createMigrateRouter({
       });
     } catch (error) {
       console.error('Error queueing migration job:', error);
-      return res.status(500).json({
-        status: error.status,
-        error: error.message || error.errors?.[0]?.message
-      });
+      return res.status(500).json({ error: 'Failed to enqueue playlist migration' });
     }
   });
 

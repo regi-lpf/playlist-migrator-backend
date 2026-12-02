@@ -252,23 +252,118 @@ export function startMigrationWorker(deps = {}) {
   return worker;
 }
 
+/**
+ * Create an idempotent graceful shutdown handler for HTTP server, worker, queue, Redis, and DB pool.
+ * @param {object} [resources]
+ * @returns {(signal?: string) => Promise<void>}
+ */
+export function createShutdownHandler({
+  server,
+  worker,
+  migrationQueue,
+  redisConnections = [],
+  pool
+} = {}) {
+  let shutdownPromise = null;
+
+  return async function shutdown(signal) {
+    if (shutdownPromise) {
+      return shutdownPromise;
+    }
+
+    shutdownPromise = (async () => {
+      const runSafe = async (fn) => {
+        try {
+          await fn();
+        } catch (err) {
+          console.error(`Shutdown cleanup error${signal ? ` (${signal})` : ''}:`, err);
+        }
+      };
+
+      if (server?.close) {
+        await runSafe(() => new Promise((resolve, reject) => {
+          let settled = false;
+          const done = (err) => {
+            if (settled) return;
+            settled = true;
+            if (err) reject(err);
+            else resolve();
+          };
+          try {
+            const result = server.close(done);
+            if (result && typeof result.then === 'function') {
+              result.then(() => done(), done);
+            } else if (server.close.length === 0) {
+              done();
+            }
+          } catch (err) {
+            done(err);
+          }
+        }));
+      }
+
+      if (worker?.close) {
+        await runSafe(() => worker.close());
+      }
+
+      if (migrationQueue?.close) {
+        await runSafe(() => migrationQueue.close());
+      }
+
+      const redisTasks = [];
+      for (const conn of redisConnections) {
+        if (conn?.quit) {
+          redisTasks.push(runSafe(() => conn.quit()));
+        }
+      }
+      await Promise.all(redisTasks);
+
+      if (pool?.end) {
+        await runSafe(() => pool.end());
+      }
+    })();
+
+    return shutdownPromise;
+  };
+}
+
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
 
 if (isMain) {
   validateEnv();
   const config = getEnvConfig();
-  const { db } = createDb(config.databaseUrl);
+  const { pool, db } = createDb(config.databaseUrl);
   const jobsRepo = createJobsRepository(db);
   const queueConnection = createRedisConnection(config.redisUrl);
   const workerConnection = createRedisConnection(config.redisUrl);
   const migrationQueue = createMigrationQueue(queueConnection);
 
-  startMigrationWorker({
+  const worker = startMigrationWorker({
     config,
     jobsRepo,
     migrationQueue,
     connection: workerConnection,
     redis: queueConnection
   });
+
+  const shutdown = createShutdownHandler({
+    worker,
+    migrationQueue,
+    redisConnections: [queueConnection, workerConnection],
+    pool
+  });
+
+  for (const signal of ['SIGTERM', 'SIGINT']) {
+    process.on(signal, () => {
+      shutdown(signal).then(
+        () => process.exit(0),
+        (err) => {
+          console.error(`Error during ${signal} shutdown:`, err);
+          process.exit(1);
+        }
+      );
+    });
+  }
+
   console.log('Migration worker started');
 }
