@@ -127,10 +127,13 @@ async function getSpotifyTracks(token, playlistId) {
     url = data.next;
   }
 
-  return tracks.map(item => ({
-    track: item.track.name,
-    artist: item.track.artists[0]?.name
-  }));
+  return tracks
+    .filter(item => item?.track && !item.track.is_local)
+    .map(item => ({
+      track: item.track.name,
+      artist: item.track.artists?.[0]?.name || '',
+      durationMs: item.track.duration_ms ?? null
+    }));
 }
 
 app.post('/migrate/spotify-to-youtube', async (req, res) => {
@@ -142,8 +145,19 @@ app.post('/migrate/spotify-to-youtube', async (req, res) => {
     return res.status(400).json({ error: 'Spotify URL and YouTube tokens (via cookies) are required' });
   }
 
+  const matchSpotify = spotifyUrl.match(/playlist\/([a-zA-Z0-9]+)/);
+  if (!matchSpotify) return res.status(400).json({ error: 'Invalid Spotify URL' });
+  const playlistId = matchSpotify[1];
+
+  let youtubeId = null;
+  if (youtubeUrl) {
+    const matchYoutube = youtubeUrl.match(/list=([a-zA-Z0-9_-]+)/);
+    if (!matchYoutube) return res.status(400).json({ error: 'Invalid YouTube playlist URL' });
+    youtubeId = matchYoutube[1];
+  }
+
   // Get user ID from YouTube API
-  const userOAuth = new google.auth.OAuth2(client_id, client_secret, redirect_uri);
+  const userOAuth = createOAuthClient();
   userOAuth.setCredentials({
     access_token: userAccessToken,
     refresh_token: userRefreshToken
@@ -172,28 +186,9 @@ app.post('/migrate/spotify-to-youtube', async (req, res) => {
 
   userQueues.set(userId, { pending: true });
 
-  const matchSpotify = spotifyUrl.match(/playlist\/([a-zA-Z0-9]+)/);
-  if (!matchSpotify) return res.status(400).json({ error: 'Invalid Spotify URL' });
-  const playlistId = matchSpotify[1];
-
-  let youtubeId = null;
-  if (youtubeUrl) {
-    const matchYoutube = youtubeUrl.match(/list=([a-zA-Z0-9_-]+)/);
-    if (!matchYoutube) return res.status(400).json({ error: 'Invalid YouTube playlist URL' });
-    youtubeId = matchYoutube[1];
-  }
-
   try {
     const spotifyToken = await getSpotifyToken(env.CLIENT_ID, env.CLIENT_SECRET);
     const tracks = await getSpotifyTracks(spotifyToken, playlistId);
-
-    const userOAuth = new google.auth.OAuth2(client_id, client_secret, redirect_uri);
-    userOAuth.setCredentials({
-      access_token: userAccessToken,
-      refresh_token: userRefreshToken
-    });
-
-    const youtube = google.youtube({ version: 'v3', auth: userOAuth });
 
     if (!youtubeId) {
       const newPlaylistName = await getSpotifyPlaylistName(spotifyToken, playlistId);
