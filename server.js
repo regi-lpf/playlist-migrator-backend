@@ -25,11 +25,9 @@ app.use(cors({
 
 app.use(bodyParser.json());
 
-const oauth2Client = new google.auth.OAuth2(
-  client_id,
-  client_secret,
-  redirect_uri
-);
+function createOAuthClient() {
+  return new google.auth.OAuth2(client_id, client_secret, redirect_uri);
+}
 
 function delay(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
@@ -39,6 +37,7 @@ function delay(ms) {
 const userQueues = new Map();
 
 app.get('/auth/youtube', (req, res) => {
+  const oauth2Client = createOAuthClient();
   const url = oauth2Client.generateAuthUrl({
     access_type: 'offline',
     scope: ['https://www.googleapis.com/auth/youtube', 'https://www.googleapis.com/auth/youtube.force-ssl'],
@@ -49,30 +48,44 @@ app.get('/auth/youtube', (req, res) => {
 
 app.get('/oauth2callback', async (req, res) => {
   const { code } = req.query;
-  const { tokens } = await oauth2Client.getToken(code);
-  oauth2Client.setCredentials(tokens);
+  if (!code || typeof code !== 'string') {
+    return res.status(400).json({ error: 'Missing OAuth authorization code' });
+  }
 
-  const { access_token, refresh_token } = tokens;
-  
-  res.cookie('accessToken', access_token, {
-    httpOnly: true,
-    secure: true,             // REQUIRED for SameSite=None
-    sameSite: 'None',         // REQUIRED for cross-site cookies
-    maxAge: 1000 * 60 * 60
-  });
+  try {
+    const oauth2Client = createOAuthClient();
+    const { tokens } = await oauth2Client.getToken(code);
+    const { access_token, refresh_token } = tokens;
 
-  res.cookie('refreshToken', refresh_token, {
-    httpOnly: true,
-    secure: true,
-    sameSite: 'None',
-    maxAge: 1000 * 60 * 60 * 24 * 30
-  });  
+    if (access_token) {
+      res.cookie('accessToken', access_token, {
+        httpOnly: true,
+        secure: true,             // REQUIRED for SameSite=None
+        sameSite: 'None',         // REQUIRED for cross-site cookies
+        maxAge: 1000 * 60 * 60
+      });
+    }
 
-  res.redirect(`https://regilpf-s2y.vercel.app/youtube-auth-success.html?token=${access_token}&refresh=${refresh_token}`);
+    if (refresh_token) {
+      res.cookie('refreshToken', refresh_token, {
+        httpOnly: true,
+        secure: true,
+        sameSite: 'None',
+        maxAge: 1000 * 60 * 60 * 24 * 30
+      });
+    }
+
+    res.redirect('https://regilpf-s2y.vercel.app/youtube-auth-success.html');
+  } catch (err) {
+    console.error('OAuth callback error:', err);
+    res.status(500).json({ error: 'Failed to complete YouTube authentication' });
+  }
 });
 
 app.get('/check-auth', (req, res) => {
-  if (!oauth2Client.credentials) return res.sendStatus(401);
+  if (!req.cookies.accessToken && !req.cookies.refreshToken) {
+    return res.sendStatus(401);
+  }
   res.sendStatus(200);
 });
 
