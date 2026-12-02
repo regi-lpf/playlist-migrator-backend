@@ -1,0 +1,272 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { getEnvConfig, validateEnv } from '../src/config/env.js';
+import {
+  parseSpotifyPlaylistId,
+  getSpotifyToken,
+  getSpotifyPlaylistName,
+  getSpotifyTracks
+} from '../src/services/spotify.js';
+import {
+  parseYouTubePlaylistId,
+  insertVideo
+} from '../src/services/youtube.js';
+import { createApp } from '../server.js';
+
+function startTestServer(app) {
+  return new Promise((resolve) => {
+    const server = http.createServer(app);
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      resolve({
+        baseUrl: `http://127.0.0.1:${port}`,
+        close: () => new Promise((done) => server.close(done))
+      });
+    });
+  });
+}
+
+test('validateEnv throws listing all missing keys and passes when all required vars exist', () => {
+  assert.throws(
+    () => validateEnv({ GOOGLE_CLIENT_ID: 'gid', CLIENT_ID: 'cid' }),
+    /Missing required environment variables: GOOGLE_CLIENT_SECRET, GOOGLE_REDIRECT_URI, CLIENT_SECRET/
+  );
+
+  assert.doesNotThrow(() =>
+    validateEnv({
+      GOOGLE_CLIENT_ID: 'gid',
+      GOOGLE_CLIENT_SECRET: 'gsec',
+      GOOGLE_REDIRECT_URI: 'http://localhost:3000/oauth2callback',
+      CLIENT_ID: 'sid',
+      CLIENT_SECRET: 'ssec'
+    })
+  );
+});
+
+test('getEnvConfig returns defaults and overrides', () => {
+  const defaults = getEnvConfig({});
+  assert.equal(defaults.port, 3000);
+  assert.equal(defaults.frontendUrl, 'https://regilpf-s2y.vercel.app');
+
+  const custom = getEnvConfig({
+    PORT: '8080',
+    FRONTEND_URL: 'http://localhost:5173',
+    GOOGLE_CLIENT_ID: 'gid',
+    GOOGLE_CLIENT_SECRET: 'gsec',
+    GOOGLE_REDIRECT_URI: 'http://localhost:8080/oauth2callback',
+    CLIENT_ID: 'sid',
+    CLIENT_SECRET: 'ssec'
+  });
+  assert.equal(custom.port, 8080);
+  assert.equal(custom.frontendUrl, 'http://localhost:5173');
+  assert.equal(custom.spotifyClientId, 'sid');
+});
+
+test('spotify service parses IDs, fetches token/name, paginates, and filters null/local tracks', async () => {
+  assert.equal(
+    parseSpotifyPlaylistId('https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc'),
+    '37i9dQZF1DXcBWIGoYBM5M'
+  );
+  assert.equal(parseSpotifyPlaylistId('https://open.spotify.com/album/123'), null);
+
+  const mockTokenFetch = async (url, init) => {
+    assert.equal(url, 'https://accounts.spotify.com/api/token');
+    assert.equal(init.method, 'POST');
+    return {
+      ok: true,
+      json: async () => ({ access_token: 'sp_tok' })
+    };
+  };
+  assert.equal(await getSpotifyToken('id', 'sec', mockTokenFetch), 'sp_tok');
+
+  const mockNameFetch = async () => ({
+    ok: true,
+    json: async () => ({ name: 'Roadtrip Mix' })
+  });
+  assert.equal(await getSpotifyPlaylistName('sp_tok', 'pl1', mockNameFetch), 'Roadtrip Mix');
+
+  const pages = new Map([
+    [
+      'https://api.spotify.com/v1/playlists/pl1/tracks',
+      {
+        ok: true,
+        json: async () => ({
+          items: [
+            { track: null },
+            { track: { name: 'Local Song', is_local: true, artists: [{ name: 'Local' }], duration_ms: 1000 } },
+            { track: { name: 'Song A', is_local: false, artists: [{ name: 'Artist A' }], duration_ms: 180000 } }
+          ],
+          next: 'https://api.spotify.com/v1/playlists/pl1/tracks?offset=100'
+        })
+      }
+    ],
+    [
+      'https://api.spotify.com/v1/playlists/pl1/tracks?offset=100',
+      {
+        ok: true,
+        json: async () => ({
+          items: [
+            { track: { name: 'Song B', is_local: false, artists: [], duration_ms: undefined } }
+          ],
+          next: null
+        })
+      }
+    ]
+  ]);
+
+  const tracks = await getSpotifyTracks('sp_tok', 'pl1', async (url) => pages.get(url));
+  assert.deepEqual(tracks, [
+    { track: 'Song A', artist: 'Artist A', durationMs: 180000 },
+    { track: 'Song B', artist: '', durationMs: null }
+  ]);
+});
+
+test('youtube service parses playlist IDs and retries 409 errors only', async () => {
+  assert.equal(
+    parseYouTubePlaylistId('https://www.youtube.com/playlist?list=PL_abc-123'),
+    'PL_abc-123'
+  );
+  assert.equal(parseYouTubePlaylistId('https://www.youtube.com/watch?v=dQw4w9WgXcQ'), null);
+
+  let attempts = 0;
+  let delayedMs = [];
+  const mockYoutube = {
+    playlistItems: {
+      insert: async () => {
+        attempts++;
+        if (attempts < 3) {
+          const err = new Error('Conflict');
+          err.code = 409;
+          throw err;
+        }
+      }
+    }
+  };
+
+  await insertVideo(mockYoutube, 'PL1', 'VID1', 5, async (ms) => {
+    delayedMs.push(ms);
+  });
+  assert.equal(attempts, 3);
+  assert.deepEqual(delayedMs, [1000, 1000]);
+
+  const fatalYoutube = {
+    playlistItems: {
+      insert: async () => {
+        const err = new Error('Quota Exceeded');
+        err.code = 403;
+        throw err;
+      }
+    }
+  };
+  await assert.rejects(() => insertVideo(fatalYoutube, 'PL1', 'VID1', 5, async () => {}), /Quota Exceeded/);
+});
+
+test('auth routes handle check-auth and oauth2callback safely', async () => {
+  const app = createApp({
+    config: {
+      port: 0,
+      frontendUrl: 'https://frontend.example',
+      spotifyClientId: 'sid',
+      spotifyClientSecret: 'ssec'
+    },
+    createOAuthClientFn: () => ({
+      getToken: async (code) => {
+        assert.equal(code, 'auth_code_123');
+        return { tokens: { access_token: 'yt_access', refresh_token: 'yt_refresh' } };
+      }
+    })
+  });
+
+  const server = await startTestServer(app);
+  try {
+    const unauth = await fetch(`${server.baseUrl}/check-auth`);
+    assert.equal(unauth.status, 401);
+
+    const authed = await fetch(`${server.baseUrl}/check-auth`, {
+      headers: { Cookie: 'accessToken=abc' }
+    });
+    assert.equal(authed.status, 200);
+
+    const missingCode = await fetch(`${server.baseUrl}/oauth2callback`);
+    assert.equal(missingCode.status, 400);
+
+    const callbackRes = await fetch(`${server.baseUrl}/oauth2callback?code=auth_code_123`, {
+      redirect: 'manual'
+    });
+    assert.equal(callbackRes.status, 302);
+    assert.equal(
+      callbackRes.headers.get('location'),
+      'https://frontend.example/youtube-auth-success.html'
+    );
+    const setCookie = callbackRes.headers.getSetCookie?.() || [callbackRes.headers.get('set-cookie')];
+    const joinedCookies = setCookie.join('; ');
+    assert.match(joinedCookies, /accessToken=yt_access/);
+    assert.match(joinedCookies, /refreshToken=yt_refresh/);
+    assert.match(joinedCookies, /HttpOnly/i);
+  } finally {
+    await server.close();
+  }
+});
+
+test('migrate route validates URLs without locking user and migrates tracks with mocks', async () => {
+  const userQueues = new Map();
+  const insertedVideos = [];
+
+  const app = createApp({
+    config: {
+      port: 0,
+      frontendUrl: 'https://frontend.example',
+      spotifyClientId: 'sid',
+      spotifyClientSecret: 'ssec'
+    },
+    userQueues,
+    createYouTubeClient: () => ({ mocked: true }),
+    getAuthenticatedUserId: async () => 'channel_1',
+    getSpotifyToken: async () => 'sp_tok',
+    getSpotifyPlaylistName: async () => 'My Migrated Playlist',
+    getSpotifyTracks: async () => [
+      { artist: 'Artist 1', track: 'Track 1', durationMs: 120000 },
+      { artist: 'Missing', track: 'Song', durationMs: 100000 }
+    ],
+    searchVideos: async (q) => (q.includes('Track 1') ? ['vid_0000001'] : []),
+    createYouTubePlaylist: async (_yt, title) => {
+      assert.equal(title, 'My Migrated Playlist');
+      return 'PL_NEW_123';
+    },
+    insertVideo: async (_yt, playlistId, videoId) => {
+      insertedVideos.push({ playlistId, videoId });
+    },
+    delayFn: async () => {}
+  });
+
+  const server = await startTestServer(app);
+  try {
+    const invalidRes = await fetch(`${server.baseUrl}/migrate/spotify-to-youtube`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: 'accessToken=at; refreshToken=rt'
+      },
+      body: JSON.stringify({ spotifyUrl: 'https://example.com/not-a-playlist' })
+    });
+    assert.equal(invalidRes.status, 400);
+    assert.equal(userQueues.has('channel_1'), false);
+
+    const okRes = await fetch(`${server.baseUrl}/migrate/spotify-to-youtube`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: 'accessToken=at; refreshToken=rt'
+      },
+      body: JSON.stringify({ spotifyUrl: 'https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M' })
+    });
+    assert.equal(okRes.status, 200);
+    const body = await okRes.json();
+    assert.equal(body.youtubePlaylistUrl, 'https://www.youtube.com/playlist?list=PL_NEW_123');
+    assert.deepEqual(insertedVideos, [{ playlistId: 'PL_NEW_123', videoId: 'vid_0000001' }]);
+    assert.deepEqual(userQueues.get('channel_1'), { pending: false });
+  } finally {
+    await server.close();
+  }
+});
