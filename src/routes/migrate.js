@@ -6,9 +6,7 @@ import { extractRequestAuth } from '../services/authSession.js';
 import { enqueueMigrationJob } from '../queue/migrationQueue.js';
 import {
   parseSpotifyPlaylistId,
-  getSpotifyToken,
-  getSpotifyPlaylistName,
-  getSpotifyTracks
+  getSpotifyPlaylist
 } from '../services/spotify.js';
 import {
   parseYouTubePlaylistId,
@@ -27,9 +25,7 @@ export function createMigrateRouter({
   enqueueMigrationJob: enqueueMigrationJobFn = enqueueMigrationJob,
   createYouTubeClient: createYouTubeClientFn = createYouTubeClient,
   getAuthenticatedUserId: getAuthenticatedUserIdFn = getAuthenticatedUserId,
-  getSpotifyToken: getSpotifyTokenFn = getSpotifyToken,
-  getSpotifyPlaylistName: getSpotifyPlaylistNameFn = getSpotifyPlaylistName,
-  getSpotifyTracks: getSpotifyTracksFn = getSpotifyTracks
+  getSpotifyPlaylist: getSpotifyPlaylistFn = getSpotifyPlaylist
 } = {}) {
   const router = Router();
 
@@ -90,26 +86,24 @@ export function createMigrateRouter({
         });
       }
 
-      let playlistName;
-      let tracks;
+      let playlist;
       try {
-        const spotifyToken = await getSpotifyTokenFn(
-          config.spotifyClientId,
-          config.spotifyClientSecret
-        );
-        [playlistName, tracks] = await Promise.all([
-          getSpotifyPlaylistNameFn(spotifyToken, playlistId),
-          getSpotifyTracksFn(spotifyToken, playlistId)
-        ]);
+        playlist = await getSpotifyPlaylistFn(playlistId);
       } catch (spotifyError) {
         const spotifyStatus = spotifyError?.status ?? spotifyError?.response?.status;
         if (spotifyStatus === 404 || spotifyStatus === 403) {
           return res.status(404).json({ error: 'Spotify playlist not found or is private' });
         }
         if (spotifyStatus === 429) {
-          return res.status(503).json({ error: 'Spotify API rate limit reached. Please retry shortly.' });
+          return res.status(503).json({ error: 'Spotify rate limit reached. Please retry shortly.' });
         }
         throw spotifyError;
+      }
+
+      const playlistName = playlist?.name || 'Migrated Spotify Playlist';
+      const tracks = Array.isArray(playlist?.tracks) ? playlist.tracks : [];
+      if (tracks.length === 0) {
+        return res.status(422).json({ error: 'Spotify playlist has no playable tracks to migrate' });
       }
 
       const encryptedRefreshToken = encryptTokenFn(
