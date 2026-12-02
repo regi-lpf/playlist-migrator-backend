@@ -1,7 +1,8 @@
 import { Router } from 'express';
-import { search } from '@regi_lpf/s2y-query';
 import { getEnvConfig } from '../config/env.js';
 import { createYouTubeClient } from '../services/googleAuth.js';
+import { encryptToken } from '../services/crypto.js';
+import { enqueueMigrationJob } from '../queue/migrationQueue.js';
 import {
   parseSpotifyPlaylistId,
   getSpotifyToken,
@@ -9,11 +10,8 @@ import {
   getSpotifyTracks
 } from '../services/spotify.js';
 import {
-  delay,
   parseYouTubePlaylistId,
-  getAuthenticatedUserId,
-  createYouTubePlaylist,
-  insertVideo
+  getAuthenticatedUserId
 } from '../services/youtube.js';
 
 /**
@@ -22,16 +20,15 @@ import {
  */
 export function createMigrateRouter({
   config = getEnvConfig(),
-  userQueues = new Map(),
+  jobsRepo,
+  migrationQueue,
+  encryptToken: encryptTokenFn = encryptToken,
+  enqueueMigrationJob: enqueueMigrationJobFn = enqueueMigrationJob,
   createYouTubeClient: createYouTubeClientFn = createYouTubeClient,
   getAuthenticatedUserId: getAuthenticatedUserIdFn = getAuthenticatedUserId,
-  createYouTubePlaylist: createYouTubePlaylistFn = createYouTubePlaylist,
-  insertVideo: insertVideoFn = insertVideo,
   getSpotifyToken: getSpotifyTokenFn = getSpotifyToken,
   getSpotifyPlaylistName: getSpotifyPlaylistNameFn = getSpotifyPlaylistName,
-  getSpotifyTracks: getSpotifyTracksFn = getSpotifyTracks,
-  searchVideos = search,
-  delayFn = delay
+  getSpotifyTracks: getSpotifyTracksFn = getSpotifyTracks
 } = {}) {
   const router = Router();
 
@@ -69,41 +66,51 @@ export function createMigrateRouter({
       return res.status(500).json({ error: 'Could not retrieve user ID', details: err.message });
     }
 
-    if (userQueues.has(userId) && userQueues.get(userId).pending) {
-      return res.status(429).json({ error: 'Migration already in progress for this user' });
-    }
-
-    userQueues.set(userId, { pending: true });
-
     try {
+      const activeJob = await jobsRepo.findActiveJobForUser(userId);
+      if (activeJob) {
+        return res.status(429).json({
+          error: 'Migration already in progress for this user',
+          jobId: activeJob.id
+        });
+      }
+
       const spotifyToken = await getSpotifyTokenFn(
         config.spotifyClientId,
         config.spotifyClientSecret
       );
-      const tracks = await getSpotifyTracksFn(spotifyToken, playlistId);
+      const [playlistName, tracks] = await Promise.all([
+        getSpotifyPlaylistNameFn(spotifyToken, playlistId),
+        getSpotifyTracksFn(spotifyToken, playlistId)
+      ]);
 
-      if (!youtubeId) {
-        const newPlaylistName = await getSpotifyPlaylistNameFn(spotifyToken, playlistId);
-        youtubeId = await createYouTubePlaylistFn(youtube, newPlaylistName);
-      }
+      const encryptedRefreshToken = encryptTokenFn(
+        userRefreshToken,
+        config.tokenEncryptionKey
+      );
 
-      for (const t of tracks) {
-        const q = `${t.artist} ${t.track}`;
-        const ytRes = await searchVideos(q);
-        const videoId = ytRes[0];
+      const job = await jobsRepo.createJobWithTracks({
+        youtubeUserId: userId,
+        spotifyPlaylistId: playlistId,
+        youtubePlaylistId: youtubeId,
+        playlistName,
+        encryptedRefreshToken,
+        tracks
+      });
 
-        if (videoId) {
-          await insertVideoFn(youtube, youtubeId, videoId);
-          await delayFn(300);
-        }
-      }
+      await enqueueMigrationJobFn(migrationQueue, job.id);
 
-      res.json({ youtubePlaylistUrl: `https://www.youtube.com/playlist?list=${youtubeId}` });
+      return res.status(202).json({
+        jobId: job.id,
+        status: job.status,
+        totalTracks: tracks.length
+      });
     } catch (error) {
-      console.log(error);
-      res.status(500).json({ status: error.status, error: error.message || error.errors?.[0]?.message });
-    } finally {
-      userQueues.set(userId, { pending: false });
+      console.error('Error queueing migration job:', error);
+      return res.status(500).json({
+        status: error.status,
+        error: error.message || error.errors?.[0]?.message
+      });
     }
   });
 

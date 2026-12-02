@@ -4,8 +4,13 @@ import cookieParser from 'cookie-parser';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { getEnvConfig, validateEnv } from './src/config/env.js';
+import { createDb } from './src/db/index.js';
+import { createJobsRepository } from './src/db/jobsRepository.js';
+import { createRedisConnection, createMigrationQueue } from './src/queue/migrationQueue.js';
+import { createHealthRouter } from './src/routes/health.js';
 import { createAuthRouter } from './src/routes/auth.js';
 import { createMigrateRouter } from './src/routes/migrate.js';
+import { createJobsRouter } from './src/routes/jobs.js';
 
 /**
  * Create and configure the Express application.
@@ -22,8 +27,10 @@ export function createApp(deps = {}) {
   }));
   app.use(express.json());
 
+  app.use(createHealthRouter());
   app.use(createAuthRouter({ ...deps, config }));
   app.use(createMigrateRouter({ ...deps, config }));
+  app.use(createJobsRouter({ ...deps, config }));
 
   return app;
 }
@@ -33,7 +40,12 @@ const isMain = process.argv[1] && import.meta.url === pathToFileURL(resolve(proc
 if (isMain) {
   validateEnv();
   const config = getEnvConfig();
-  const app = createApp({ config });
+  const { pool, db } = createDb(config.databaseUrl);
+  const jobsRepo = createJobsRepository(db);
+  const redisConnection = createRedisConnection(config.redisUrl);
+  const migrationQueue = createMigrationQueue(redisConnection);
+
+  const app = createApp({ config, pool, db, jobsRepo, migrationQueue });
   app.listen(config.port, () => {
     console.log(`Servidor rodando em ${config.port}`);
   });
