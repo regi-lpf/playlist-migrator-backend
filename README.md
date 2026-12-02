@@ -4,47 +4,85 @@
 [![Render Deployment](https://img.shields.io/badge/Backend-Render-blue?style=for-the-badge)](https://playlist-migrator-backend.onrender.com)
 [![License](https://img.shields.io/github/license/regilpf/playlist-migrator-frontend?style=for-the-badge)](LICENSE)
 
-**Backend for the Spotify-to-YouTube playlist migrator**
-
-**S2Y** is a personal project created to deepen my understanding of JavaScript and Node.js. It allows you to "clone" any public Spotify playlist and recreate it in your YouTube account.
+**Backend for the Spotify-to-YouTube playlist migrator (S2Y)** — an asynchronous, quota-aware Express API and BullMQ worker backed by PostgreSQL and Redis.
 
 ---
 
-### 🛠 Tech Stack
+## Architecture
 
-- 🎨 **Frontend:** HTML, CSS, JavaScript  
-- ⚙️ **Backend:** Node.js  
-- 🔐 **APIs:** Google OAuth 2.0, YouTube Data API v3  
-- 🧰 **Tooling:** `googleapis`, a custom-built NPM package inspired by *aiotube*
+- **API Server (`Express`, `server.js`)**: Handles Google/YouTube OAuth 2.0 cookies, validates Spotify/YouTube playlist URLs, fetches Spotify tracks, encrypts the user's YouTube OAuth refresh token with AES-256-GCM (`src/services/crypto.js`), persists the job and track rows in PostgreSQL, and enqueues a job in BullMQ (`202 Accepted`).
+- **Persistence (`Drizzle ORM` + `PostgreSQL` / `Neon`)**: Stores `migration_jobs` and `migration_tracks` (`src/db/schema.js`, `src/db/jobsRepository.js`) so job progress, playlist IDs, failed tracks, and `paused_quota` resume timestamps survive restarts. Encrypted refresh tokens are wiped on job completion or failure.
+- **Queue & Resumable Worker (`BullMQ` + `IORedis` / `Upstash`, `src/queue/migrationQueue.js`, `src/worker.js`)**:
+  - Processes pending tracks in batches of 50.
+  - Searches YouTube via `@regi_lpf/s2y-query` (preferring duration matches within 15s when detailed metadata is available).
+  - Deduplicates against existing playlist videos via `youtube.playlistItems.list` (`listPlaylistVideoIds`).
+  - Isolates per-track failures (`not_found`, `failed`) without aborting the playlist.
+  - Detects YouTube `403 quotaExceeded` / `dailyLimitExceeded` errors (and tracks `YOUTUBE_DAILY_QUOTA_LIMIT`), pauses the job as `paused_quota`, and re-enqueues a delayed BullMQ resume job for the next `00:00:00 America/Los_Angeles` (PST/PDT) + jitter (`src/services/quota.js`).
 
----
+### Endpoints
 
-### 🚀 Live Demo
-
-👉 [**Backend deployment here**]([https://regilpf-s2y.vercel.app](https://playlist-migrator-backend.onrender.com))
-
----
-
-### 🌐 Deployment
-
-| Layer     | Platform |
-|-----------|----------|
-| Frontend  | [Vercel](https://vercel.com) |
-| Backend   | [Render](https://render.com) |
-
-> I plan to consolidate or migrate the deployment setup in future iterations.
+| Method | Path | Description |
+|--------|------|-------------|
+| `GET` | `/health` | Health check (`200 { "status": "ok" }`) |
+| `GET` | `/auth/youtube` | Starts Google OAuth 2.0 consent flow |
+| `GET` | `/oauth2callback` | Sets `HttpOnly` `accessToken` / `refreshToken` cookies and redirects to `FRONTEND_URL` |
+| `GET` | `/check-auth` | Returns `200` if auth cookies exist, else `401` |
+| `POST` | `/migrate/spotify-to-youtube` | Persists and enqueues a migration job (`202` with `jobId`, or `429` if user already has an active job) |
+| `GET` | `/jobs/:jobId` | Returns public job progress, `youtubePlaylistUrl`, `resumeAfter`, and `failedTracks` |
 
 ---
 
-### 📌 Status
+## Environment Variables
 
-This is a **work-in-progress** project I develop during my free time. It’s functional and may be useful to others, but still subject to ongoing improvement.
+| Variable | Required | Default | Description |
+|----------|----------|---------|-------------|
+| `PORT` | No | `3000` | HTTP server port |
+| `FRONTEND_URL` | No | `https://regilpf-s2y.vercel.app` | Allowed CORS origin and OAuth redirect target |
+| `GOOGLE_CLIENT_ID` | Yes | — | Google OAuth 2.0 client ID |
+| `GOOGLE_CLIENT_SECRET` | Yes | — | Google OAuth 2.0 client secret |
+| `GOOGLE_REDIRECT_URI` | Yes | — | OAuth callback URL (e.g. `http://localhost:3000/oauth2callback`) |
+| `CLIENT_ID` | Yes | — | Spotify Web API client ID |
+| `CLIENT_SECRET` | Yes | — | Spotify Web API client secret |
+| `DATABASE_URL` | Yes | — | PostgreSQL connection string (SSL auto-enabled for `neon.tech` or `sslmode=require`) |
+| `REDIS_URL` | Yes | — | Redis connection string (`rediss://...` automatically enables TLS for Upstash) |
+| `TOKEN_ENCRYPTION_KEY` | Yes | — | 64-char hex or 32-byte base64 key for AES-256-GCM token encryption |
+| `RUN_WORKER` | No | `true` | Runs the BullMQ worker in-process inside `server.js` unless set to `'false'` |
+| `YOUTUBE_DAILY_QUOTA_LIMIT` | No | `9500` | Soft daily YouTube API unit cap before proactively pausing until midnight PT |
 
 ---
 
-### 💡 Feedback & Contribution
+## Local Development (`docker-compose`)
 
-Feel free to explore, open issues, suggest improvements, or contribute if you find this helpful!
+1. Start local PostgreSQL 16 and Redis 7:
+   ```bash
+   docker-compose up -d
+   ```
+2. Configure `.env` with `DATABASE_URL=postgresql://s2y:s2y_dev_password@localhost:5432/s2y`, `REDIS_URL=redis://localhost:6379`, OAuth/Spotify credentials, and a 32-byte `TOKEN_ENCRYPTION_KEY` (e.g. `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`).
+3. Install dependencies and apply Drizzle migrations:
+   ```bash
+   npm install
+   npm run db:migrate
+   ```
+4. Start the API + in-process worker (or run `node src/worker.js` separately with `RUN_WORKER=false`):
+   ```bash
+   npm start
+   ```
+5. Run syntax checks and tests:
+   ```bash
+   npm run check
+   npm test
+   ```
+
+---
+
+## Neon, Upstash & Render Free-Tier Setup
+
+- **Database (Neon)**: Create a Neon PostgreSQL database, set `DATABASE_URL` (with `?sslmode=require`), and run `npm run db:migrate`.
+- **Queue (Upstash Redis)**: Create an Upstash Redis database and set `REDIS_URL` using the `rediss://` TLS URI.
+- **Compute (Render Web Service)**:
+  - Keep `RUN_WORKER=true` so the BullMQ worker runs in-process inside the single free-tier Web Service without needing a paid Background Worker service.
+  - Because Render free-tier web services spin down after inactivity, configure a free external cron job (e.g. cron-job.org) to ping `GET /health` shortly after midnight Pacific Time (`00:02 PT`, or e.g. `08:02 UTC` / `07:02 UTC`) so the service wakes up and the BullMQ worker processes any delayed `paused_quota` resume jobs.
+- **Optional Unified Static Frontend**: To avoid cross-site third-party cookie restrictions between separate Vercel and Render domains, you can optionally build/copy the frontend static assets into a `public/` folder and serve them from Express via `express.static(...)` on the same origin as the API.
 
 ---
 
