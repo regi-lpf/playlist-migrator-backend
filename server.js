@@ -5,25 +5,25 @@ import { env } from 'process';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
 import { google } from 'googleapis';
-import bodyParser from 'body-parser';
 import { search } from '@regi_lpf/s2y-query';
 
 dotenv.config();
 
 const app = express();
-const port = env.PORT;
+const port = env.PORT || 3000;
 const client_id = env.GOOGLE_CLIENT_ID;
 const client_secret = env.GOOGLE_CLIENT_SECRET;
 const redirect_uri = env.GOOGLE_REDIRECT_URI;
+const frontendUrl = env.FRONTEND_URL || 'https://regilpf-s2y.vercel.app';
 
 app.use(cookieParser());
 
 app.use(cors({
-  origin: 'https://regilpf-s2y.vercel.app',
+  origin: frontendUrl,
   credentials: true
 }));
 
-app.use(bodyParser.json());
+app.use(express.json());
 
 function createOAuthClient() {
   return new google.auth.OAuth2(client_id, client_secret, redirect_uri);
@@ -75,7 +75,7 @@ app.get('/oauth2callback', async (req, res) => {
       });
     }
 
-    res.redirect('https://regilpf-s2y.vercel.app/youtube-auth-success.html');
+    res.redirect(`${frontendUrl}/youtube-auth-success.html`);
   } catch (err) {
     console.error('OAuth callback error:', err);
     res.status(500).json({ error: 'Failed to complete YouTube authentication' });
