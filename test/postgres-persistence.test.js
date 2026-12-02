@@ -98,6 +98,7 @@ function createInMemoryDrizzle() {
         playlist_name: null,
         status: 'queued',
         encrypted_refresh_token: null,
+        error_message: null,
         total_tracks: 0,
         inserted_count: 0,
         failed_count: 0,
@@ -464,6 +465,7 @@ test('createJobsRepository handles full lifecycle of jobs and tracks without lea
   assert.equal(status.failedCount, 2);
   assert.equal(status.youtubePlaylistUrl, 'https://www.youtube.com/playlist?list=PL_YT_999');
   assert.equal(status.resumeAfter?.toISOString(), resumeAt.toISOString());
+  assert.equal(status.errorMessage, null);
   assert.deepEqual(status.failedTracks, [
     {
       position: 1,
@@ -481,14 +483,15 @@ test('createJobsRepository handles full lifecycle of jobs and tracks without lea
     }
   ]);
 
-  // 9. completeJob clears encryptedRefreshToken and resumeAfter
+  // 9. completeJob clears encryptedRefreshToken, resumeAfter, and errorMessage
   const completed = await repo.completeJob(created.id);
   assert.equal(completed?.status, 'completed');
+  assert.equal(completed?.errorMessage, null);
   assert.equal(completed?.encryptedRefreshToken, null);
   assert.equal(completed?.resumeAfter, null);
   assert.equal(await repo.findActiveJobForUser('yt_channel_1'), null);
 
-  // 10. failJob clears encryptedRefreshToken and resumeAfter
+  // 10. failJob persists errorMessage and clears encryptedRefreshToken and resumeAfter
   const failedJob = await repo.createJobWithTracks({
     youtubeUserId: 'yt_channel_2',
     spotifyPlaylistId: 'sp_playlist_2',
@@ -497,11 +500,14 @@ test('createJobsRepository handles full lifecycle of jobs and tracks without lea
     tracks: []
   });
   await repo.pauseJobForQuota(failedJob.id, resumeAt);
-  const failed = await repo.failJob(failedJob.id);
+  const failed = await repo.failJob(failedJob.id, 'Playlist not found');
   assert.equal(failed?.status, 'failed');
+  assert.equal(failed?.errorMessage, 'Playlist not found');
   assert.equal(failed?.encryptedRefreshToken, null);
   assert.equal(failed?.resumeAfter, null);
   assert.equal(await repo.findActiveJobForUser('yt_channel_2'), null);
-  assert.equal((await repo.getJobStatus(failedJob.id))?.youtubePlaylistUrl, null);
+  const failedStatus = await repo.getJobStatus(failedJob.id);
+  assert.equal(failedStatus?.youtubePlaylistUrl, null);
+  assert.equal(failedStatus?.errorMessage, 'Playlist not found');
   assert.equal(jobs.length, 2);
 });

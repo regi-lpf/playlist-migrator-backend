@@ -93,16 +93,33 @@ export function createMigrateRouter({
         config.tokenEncryptionKey
       );
 
-      const job = await jobsRepo.createJobWithTracks({
-        youtubeUserId: userId,
-        spotifyPlaylistId: playlistId,
-        youtubePlaylistId: youtubeId,
-        playlistName,
-        encryptedRefreshToken,
-        tracks
-      });
+      let job;
+      try {
+        job = await jobsRepo.createJobWithTracks({
+          youtubeUserId: userId,
+          spotifyPlaylistId: playlistId,
+          youtubePlaylistId: youtubeId,
+          playlistName,
+          encryptedRefreshToken,
+          tracks
+        });
+      } catch (error) {
+        if (error?.code === '23505') {
+          const active = await jobsRepo.findActiveJobForUser(userId);
+          return res.status(429).json({
+            error: 'Migration already in progress for this user',
+            jobId: active?.id ?? null
+          });
+        }
+        throw error;
+      }
 
-      await enqueueMigrationJobFn(migrationQueue, job.id);
+      try {
+        await enqueueMigrationJobFn(migrationQueue, job.id);
+      } catch (queueErr) {
+        await jobsRepo.failJob?.(job.id, 'Failed to enqueue migration job');
+        throw queueErr;
+      }
 
       return res.status(202).json({
         jobId: job.id,

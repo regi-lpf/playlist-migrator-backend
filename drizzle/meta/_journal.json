@@ -8,6 +8,13 @@
       "when": 1796186760892,
       "tag": "0000_colossal_storm",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1796225454677,
+      "tag": "0001_job_error_and_active_idx",
+      "breakpoints": true
     }
   ]
 }

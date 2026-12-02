@@ -1,0 +1,2 @@
+ALTER TABLE "migration_jobs" ADD COLUMN "error_message" text;--> statement-breakpoint
+CREATE UNIQUE INDEX "migration_jobs_active_user_idx" ON "migration_jobs" USING btree ("youtube_user_id") WHERE "migration_jobs"."status" in ('queued', 'running', 'paused_quota');

@@ -36,6 +36,7 @@ function createInMemoryJobsRepo(initialJob, initialTracks) {
     async setJobRunning(jobId) {
       assert.equal(jobId, job.id);
       job.status = 'running';
+      job.errorMessage = null;
       return { ...job };
     },
     async setYoutubePlaylistId(jobId, youtubePlaylistId) {
@@ -71,6 +72,15 @@ function createInMemoryJobsRepo(initialJob, initialTracks) {
     async completeJob(jobId) {
       assert.equal(jobId, job.id);
       job.status = 'completed';
+      job.errorMessage = null;
+      job.encryptedRefreshToken = null;
+      job.resumeAfter = null;
+      return { ...job };
+    },
+    async failJob(jobId, errorMessage = null) {
+      assert.equal(jobId, job.id);
+      job.status = 'failed';
+      job.errorMessage = errorMessage;
       job.encryptedRefreshToken = null;
       job.resumeAfter = null;
       return { ...job };
@@ -462,4 +472,184 @@ test('@regi_lpf/s2y-query 1.1.0 exports both search and searchDetailed', async (
   assert.equal(typeof s2yQuery.search, 'function');
   assert.equal(typeof s2yQuery.searchDetailed, 'function');
   assert.deepEqual(await s2yQuery.searchDetailed(''), []);
+});
+
+test('processMigrationJob marks job failed and wipes refresh token on fatal 404 playlist error', async () => {
+  const jobId = '55555555-5555-4555-8555-555555555555';
+  const encryptedRefreshToken = encryptToken('user_refresh_token', TEST_KEY);
+  const repo = createInMemoryJobsRepo(
+    {
+      id: jobId,
+      youtubeUserId: 'yt_1',
+      spotifyPlaylistId: 'sp_1',
+      youtubePlaylistId: 'PL_MISSING',
+      playlistName: 'Missing Playlist',
+      status: 'queued',
+      encryptedRefreshToken,
+      errorMessage: null,
+      totalTracks: 1,
+      insertedCount: 0,
+      failedCount: 0,
+      resumeAfter: null
+    },
+    [{ id: 1, jobId, position: 0, artist: 'A1', trackName: 'S1', durationMs: 180000, status: 'pending' }]
+  );
+
+  await assert.rejects(
+    () =>
+      processMigrationJob(jobId, {
+        config: { tokenEncryptionKey: TEST_KEY, dailyQuotaLimit: 9500 },
+        jobsRepo: repo,
+        createYouTubeClient: () => ({}),
+        listPlaylistVideoIds: async () => {
+          const err = new Error('Playlist not found');
+          err.code = 404;
+          throw err;
+        },
+        delayFn: async () => {}
+      }),
+    /Playlist not found/
+  );
+
+  assert.equal(repo.job.status, 'failed');
+  assert.equal(repo.job.errorMessage, 'Playlist not found');
+  assert.equal(repo.job.encryptedRefreshToken, null);
+  assert.equal(repo.job.resumeAfter, null);
+});
+
+test('processMigrationJob aborts remaining tracks and calls failJob on 401 invalid_grant mid-playlist', async () => {
+  const jobId = '66666666-6666-4666-8666-666666666666';
+  const encryptedRefreshToken = encryptToken('user_refresh_token', TEST_KEY);
+  const repo = createInMemoryJobsRepo(
+    {
+      id: jobId,
+      youtubeUserId: 'yt_1',
+      spotifyPlaylistId: 'sp_1',
+      youtubePlaylistId: null,
+      playlistName: 'Revoked Auth',
+      status: 'queued',
+      encryptedRefreshToken,
+      errorMessage: null,
+      totalTracks: 3,
+      insertedCount: 0,
+      failedCount: 0,
+      resumeAfter: null
+    },
+    [
+      { id: 1, jobId, position: 0, artist: 'A1', trackName: 'S1', durationMs: 180000, status: 'pending' },
+      { id: 2, jobId, position: 1, artist: 'A2', trackName: 'S2', durationMs: 180000, status: 'pending' },
+      { id: 3, jobId, position: 2, artist: 'A3', trackName: 'S3', durationMs: 180000, status: 'pending' }
+    ]
+  );
+
+  let insertCalls = 0;
+
+  await processMigrationJob(jobId, {
+    config: { tokenEncryptionKey: TEST_KEY, dailyQuotaLimit: 9500 },
+    jobsRepo: repo,
+    createYouTubeClient: () => ({}),
+    createYouTubePlaylist: async () => 'PL_AUTH',
+    searchVideos: async (q) => {
+      if (q.includes('S1')) return ['vid_1'];
+      if (q.includes('S2')) return ['vid_2'];
+      if (q.includes('S3')) return ['vid_3'];
+      return [];
+    },
+    insertVideo: async (_yt, _playlistId, videoId) => {
+      insertCalls += 1;
+      if (videoId === 'vid_2') {
+        const err = new Error('invalid_grant');
+        err.code = 401;
+        throw err;
+      }
+    },
+    delayFn: async () => {}
+  });
+
+  assert.equal(insertCalls, 2);
+  assert.equal(repo.job.status, 'failed');
+  assert.equal(repo.job.errorMessage, 'YouTube authorization expired or was revoked');
+  assert.equal(repo.job.encryptedRefreshToken, null);
+  assert.equal(repo.tracks[0].status, 'inserted');
+  assert.equal(repo.tracks[1].status, 'pending');
+  assert.equal(repo.tracks[2].status, 'pending');
+});
+
+test('POST /migrate/spotify-to-youtube rolls back with failJob on enqueue failure and returns 429 on 23505 race', async () => {
+  const newJobId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const existingActiveId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+  const failCalls = [];
+  let mode = 'enqueue_error';
+
+  const app = createApp({
+    config: {
+      frontendUrl: 'https://frontend.example',
+      spotifyClientId: 'sid',
+      spotifyClientSecret: 'ssec',
+      tokenEncryptionKey: TEST_KEY
+    },
+    jobsRepo: {
+      findActiveJobForUser: async () =>
+        mode === 'unique_race_lookup' ? { id: existingActiveId, status: 'queued' } : null,
+      createJobWithTracks: async () => {
+        if (mode === 'unique_race') {
+          mode = 'unique_race_lookup';
+          const err = new Error('duplicate key value violates unique constraint');
+          err.code = '23505';
+          throw err;
+        }
+        return { id: newJobId, status: 'queued' };
+      },
+      failJob: async (jobId, errorMessage) => {
+        failCalls.push({ jobId, errorMessage });
+      }
+    },
+    migrationQueue: {
+      add: async () => {
+        throw new Error('Redis unavailable');
+      }
+    },
+    createYouTubeClient: () => ({}),
+    getAuthenticatedUserId: async () => 'yt_user_1',
+    getSpotifyToken: async () => 'sp_tok',
+    getSpotifyPlaylistName: async () => 'Test Playlist',
+    getSpotifyTracks: async () => [{ artist: 'A', track: 'T', durationMs: 200000 }]
+  });
+
+  const server = await startTestServer(app);
+  try {
+    const enqueueFailRes = await fetch(`${server.baseUrl}/migrate/spotify-to-youtube`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: 'accessToken=at; refreshToken=rt_secret'
+      },
+      body: JSON.stringify({
+        spotifyUrl: 'https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M'
+      })
+    });
+    assert.equal(enqueueFailRes.status, 500);
+    assert.deepEqual(failCalls, [
+      { jobId: newJobId, errorMessage: 'Failed to enqueue migration job' }
+    ]);
+
+    mode = 'unique_race';
+    const raceRes = await fetch(`${server.baseUrl}/migrate/spotify-to-youtube`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: 'accessToken=at; refreshToken=rt_secret'
+      },
+      body: JSON.stringify({
+        spotifyUrl: 'https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M'
+      })
+    });
+    assert.equal(raceRes.status, 429);
+    assert.deepEqual(await raceRes.json(), {
+      error: 'Migration already in progress for this user',
+      jobId: existingActiveId
+    });
+  } finally {
+    await server.close();
+  }
 });

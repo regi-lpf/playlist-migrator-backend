@@ -70,6 +70,18 @@ function pickBestVideoId(results, durationMs) {
 }
 
 /**
+ * Determine whether an error indicates revoked or expired YouTube OAuth credentials.
+ * @param {unknown} err
+ * @returns {boolean}
+ */
+function isFatalAuthError(err) {
+  return (
+    (err?.code ?? err?.status ?? err?.response?.status) === 401 ||
+    /invalid_grant|unauthorized|invalid credentials/i.test(String(err?.message || ''))
+  );
+}
+
+/**
  * Process a playlist migration job resumable across batches, restarts, and daily quota resets.
  * @param {string} jobId
  * @param {object} deps
@@ -102,11 +114,6 @@ export async function processMigrationJob(jobId, deps = {}) {
     return;
   }
 
-  const refreshToken = decryptTokenFn(job.encryptedRefreshToken, config.tokenEncryptionKey);
-  const youtube = createYouTubeClientFn({ refreshToken }, config);
-
-  await jobsRepo.setJobRunning(jobId);
-
   const pauseAndScheduleResume = async () => {
     const currentNow = nowFn();
     const resumeAt = getNextMidnightPacificDate(currentNow);
@@ -115,98 +122,100 @@ export async function processMigrationJob(jobId, deps = {}) {
     await enqueueMigrationJobFn(migrationQueue, jobId, delayMs);
   };
 
-  let unitsUsed = 0;
-  let youtubePlaylistId = job.youtubePlaylistId;
-  let existingIds;
+  try {
+    const refreshToken = decryptTokenFn(job.encryptedRefreshToken, config.tokenEncryptionKey);
+    const youtube = createYouTubeClientFn({ refreshToken }, config);
 
-  if (!youtubePlaylistId) {
-    try {
+    await jobsRepo.setJobRunning(jobId);
+
+    let unitsUsed = 0;
+    let youtubePlaylistId = job.youtubePlaylistId;
+    let existingIds;
+
+    if (!youtubePlaylistId) {
       youtubePlaylistId = await createYouTubePlaylistFn(youtube, job.playlistName);
       unitsUsed += PLAYLIST_INSERT_UNITS;
       await jobsRepo.setYoutubePlaylistId(jobId, youtubePlaylistId);
       existingIds = new Set();
-    } catch (err) {
-      if (isQuotaExceededError(err)) {
-        await pauseAndScheduleResume();
-        return;
-      }
-      throw err;
-    }
-  } else {
-    try {
+    } else {
       existingIds = await listPlaylistVideoIdsFn(youtube, youtubePlaylistId);
       unitsUsed += PLAYLIST_ITEMS_LIST_UNITS;
-    } catch (err) {
-      if (isQuotaExceededError(err)) {
-        await pauseAndScheduleResume();
-        return;
+    }
+
+    while (true) {
+      const pendingTracks = await jobsRepo.getNextPendingTracks(jobId, 50);
+      if (pendingTracks.length === 0) {
+        break;
       }
-      throw err;
-    }
-  }
 
-  while (true) {
-    const pendingTracks = await jobsRepo.getNextPendingTracks(jobId, 50);
-    if (pendingTracks.length === 0) {
-      break;
-    }
+      for (const track of pendingTracks) {
+        let videoId = null;
+        try {
+          const trackName = track.trackName ?? track.track ?? '';
+          const query = `${track.artist || ''} ${trackName}`.trim();
+          const searchResults = await searchVideosFn(query);
+          videoId = pickBestVideoId(searchResults, track.durationMs);
 
-    for (const track of pendingTracks) {
-      let videoId = null;
-      try {
-        const trackName = track.trackName ?? track.track ?? '';
-        const query = `${track.artist || ''} ${trackName}`.trim();
-        const searchResults = await searchVideosFn(query);
-        videoId = pickBestVideoId(searchResults, track.durationMs);
+          if (!videoId) {
+            await jobsRepo.markTrackStatus(jobId, track.id, {
+              status: 'not_found',
+              errorMessage: 'No matching YouTube video found'
+            });
+            continue;
+          }
 
-        if (!videoId) {
+          if (existingIds.has(videoId)) {
+            await jobsRepo.markTrackStatus(jobId, track.id, {
+              status: 'skipped_duplicate',
+              youtubeVideoId: videoId
+            });
+            continue;
+          }
+
+          if (
+            config?.dailyQuotaLimit > 0 &&
+            unitsUsed + PLAYLIST_ITEMS_INSERT_UNITS > config.dailyQuotaLimit
+          ) {
+            await pauseAndScheduleResume();
+            return;
+          }
+
+          await insertVideoFn(youtube, youtubePlaylistId, videoId);
+          unitsUsed += PLAYLIST_ITEMS_INSERT_UNITS;
+          existingIds.add(videoId);
           await jobsRepo.markTrackStatus(jobId, track.id, {
-            status: 'not_found',
-            errorMessage: 'No matching YouTube video found'
-          });
-          continue;
-        }
-
-        if (existingIds.has(videoId)) {
-          await jobsRepo.markTrackStatus(jobId, track.id, {
-            status: 'skipped_duplicate',
+            status: 'inserted',
             youtubeVideoId: videoId
           });
-          continue;
+          await delayFn(300);
+        } catch (err) {
+          if (isQuotaExceededError(err)) {
+            await pauseAndScheduleResume();
+            return;
+          }
+          if (isFatalAuthError(err)) {
+            await jobsRepo.failJob?.(jobId, 'YouTube authorization expired or was revoked');
+            return;
+          }
+          console.error(`Error processing track ${track.id} for job ${jobId}:`, err);
+          await jobsRepo.markTrackStatus(jobId, track.id, {
+            status: 'failed',
+            youtubeVideoId: videoId,
+            errorMessage: err.message || 'Insert failed'
+          });
         }
-
-        if (
-          config?.dailyQuotaLimit > 0 &&
-          unitsUsed + PLAYLIST_ITEMS_INSERT_UNITS > config.dailyQuotaLimit
-        ) {
-          await pauseAndScheduleResume();
-          return;
-        }
-
-        await insertVideoFn(youtube, youtubePlaylistId, videoId);
-        unitsUsed += PLAYLIST_ITEMS_INSERT_UNITS;
-        existingIds.add(videoId);
-        await jobsRepo.markTrackStatus(jobId, track.id, {
-          status: 'inserted',
-          youtubeVideoId: videoId
-        });
-        await delayFn(300);
-      } catch (err) {
-        if (isQuotaExceededError(err)) {
-          await pauseAndScheduleResume();
-          return;
-        }
-        console.error(`Error processing track ${track.id} for job ${jobId}:`, err);
-        await jobsRepo.markTrackStatus(jobId, track.id, {
-          status: 'failed',
-          youtubeVideoId: videoId,
-          errorMessage: err.message || 'Insert failed'
-        });
       }
     }
-  }
 
-  await jobsRepo.completeJob(jobId);
+    await jobsRepo.completeJob(jobId);
+  } catch (err) {
+    if (isQuotaExceededError(err)) {
+      await pauseAndScheduleResume();
+      return;
+    }
+    await jobsRepo.failJob?.(jobId, err?.message || 'Migration failed');
+    throw err;
+  }
 }
 
 /**
