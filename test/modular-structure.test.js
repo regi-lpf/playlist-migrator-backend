@@ -183,14 +183,17 @@ test('auth routes handle check-auth and oauth2callback safely', async () => {
       port: 0,
       frontendUrl: 'https://frontend.example',
       spotifyClientId: 'sid',
-      spotifyClientSecret: 'ssec'
+      spotifyClientSecret: 'ssec',
+      tokenEncryptionKey: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
     },
     createOAuthClientFn: () => ({
       getToken: async (code) => {
         assert.equal(code, 'auth_code_123');
         return { tokens: { access_token: 'yt_access', refresh_token: 'yt_refresh' } };
       }
-    })
+    }),
+    generateYouTubeAuthUrlFn: (_client, state) =>
+      `https://accounts.google.example/o/oauth2/v2/auth?state=${encodeURIComponent(state)}`
   });
 
   const server = await startTestServer(app);
@@ -198,27 +201,50 @@ test('auth routes handle check-auth and oauth2callback safely', async () => {
     const unauth = await fetch(`${server.baseUrl}/check-auth`);
     assert.equal(unauth.status, 401);
 
-    const authed = await fetch(`${server.baseUrl}/check-auth`, {
+    const accessOnly = await fetch(`${server.baseUrl}/check-auth`, {
       headers: { Cookie: 'accessToken=abc' }
+    });
+    assert.equal(accessOnly.status, 401);
+
+    const authed = await fetch(`${server.baseUrl}/check-auth`, {
+      headers: { Cookie: 'refreshToken=rt_123' }
     });
     assert.equal(authed.status, 200);
 
     const missingCode = await fetch(`${server.baseUrl}/oauth2callback`);
     assert.equal(missingCode.status, 400);
 
-    const callbackRes = await fetch(`${server.baseUrl}/oauth2callback?code=auth_code_123`, {
+    const missingState = await fetch(`${server.baseUrl}/oauth2callback?code=auth_code_123`);
+    assert.equal(missingState.status, 400);
+
+    const authStartRes = await fetch(`${server.baseUrl}/auth/youtube`, {
       redirect: 'manual'
     });
+    assert.equal(authStartRes.status, 302);
+    const authUrl = new URL(authStartRes.headers.get('location'));
+    const state = authUrl.searchParams.get('state');
+    assert.ok(state && state.length > 0);
+
+    const callbackRes = await fetch(
+      `${server.baseUrl}/oauth2callback?code=auth_code_123&state=${encodeURIComponent(state)}`,
+      { redirect: 'manual' }
+    );
     assert.equal(callbackRes.status, 302);
-    assert.equal(
+    assert.match(
       callbackRes.headers.get('location'),
-      'https://frontend.example/youtube-auth-success.html'
+      /^https:\/\/frontend\.example\/youtube-auth-success\.html#code=[0-9a-f]{64}$/
     );
     const setCookie = callbackRes.headers.getSetCookie?.() || [callbackRes.headers.get('set-cookie')];
     const joinedCookies = setCookie.join('; ');
     assert.match(joinedCookies, /accessToken=yt_access/);
     assert.match(joinedCookies, /refreshToken=yt_refresh/);
     assert.match(joinedCookies, /HttpOnly/i);
+
+    const replayState = await fetch(
+      `${server.baseUrl}/oauth2callback?code=auth_code_123&state=${encodeURIComponent(state)}`,
+      { redirect: 'manual' }
+    );
+    assert.equal(replayState.status, 400);
   } finally {
     await server.close();
   }

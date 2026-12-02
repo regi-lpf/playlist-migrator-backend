@@ -21,9 +21,23 @@ export function createApp(deps = {}) {
   const config = deps.config || getEnvConfig();
   const app = express();
 
+  app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+
+  const allowedOriginSet = new Set(
+    Array.isArray(config.allowedOrigins) && config.allowedOrigins.length > 0
+      ? config.allowedOrigins
+      : [String(config.frontendUrl || '').replace(/\/+$/, '')].filter(Boolean)
+  );
+
   app.use(cookieParser());
   app.use(cors({
-    origin: config.frontendUrl,
+    origin(origin, cb) {
+      if (!origin || allowedOriginSet.has(origin)) {
+        return cb(null, true);
+      }
+      return cb(null, false);
+    },
     credentials: true
   }));
   app.use(express.json());
@@ -46,7 +60,7 @@ if (isMain) {
   const redisConnection = createRedisConnection(config.redisUrl);
   const migrationQueue = createMigrationQueue(redisConnection);
 
-  const app = createApp({ config, pool, db, jobsRepo, migrationQueue });
+  const app = createApp({ config, pool, db, jobsRepo, migrationQueue, redis: redisConnection });
 
   if (config.runWorker) {
     const workerConnection = createRedisConnection(config.redisUrl);

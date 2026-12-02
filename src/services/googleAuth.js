@@ -21,13 +21,15 @@ export function createOAuthClient(config = getEnvConfig()) {
 /**
  * Generate a Google OAuth consent URL for YouTube access.
  * @param {import('googleapis').Auth.OAuth2Client} oauthClient
+ * @param {string} [state]
  * @returns {string}
  */
-export function generateYouTubeAuthUrl(oauthClient) {
+export function generateYouTubeAuthUrl(oauthClient, state) {
   return oauthClient.generateAuthUrl({
     access_type: 'offline',
     scope: YOUTUBE_SCOPES,
-    prompt: 'consent'
+    prompt: 'consent',
+    ...(state ? { state } : {})
   });
 }
 

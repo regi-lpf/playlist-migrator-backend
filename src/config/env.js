@@ -29,6 +29,25 @@ export function validateEnv(rawEnv = process.env) {
  * @param {Record<string, string | undefined>} [rawEnv]
  */
 export function getEnvConfig(rawEnv = process.env) {
+  const normalizedOrigins = (rawEnv.FRONTEND_URL || 'https://regi-lpf-s2y.vercel.app')
+    .split(',')
+    .map((entry) => entry.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  const frontendUrl = normalizedOrigins[0] || 'https://regi-lpf-s2y.vercel.app';
+  const originCandidates = normalizedOrigins.length > 0 ? normalizedOrigins : [frontendUrl];
+
+  const expandedOrigins = [];
+  for (const origin of originCandidates) {
+    expandedOrigins.push(origin);
+    const loopbackMatch = origin.match(/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/);
+    if (loopbackMatch) {
+      const siblingHost = loopbackMatch[1] === 'localhost' ? '127.0.0.1' : 'localhost';
+      const portSuffix = loopbackMatch[2] || '';
+      expandedOrigins.push(`http://${siblingHost}${portSuffix}`);
+    }
+  }
+  const allowedOrigins = Array.from(new Set(expandedOrigins));
+
   return {
     port: Number(rawEnv.PORT) || 3000,
     googleClientId: rawEnv.GOOGLE_CLIENT_ID,
@@ -36,7 +55,8 @@ export function getEnvConfig(rawEnv = process.env) {
     googleRedirectUri: rawEnv.GOOGLE_REDIRECT_URI,
     spotifyClientId: rawEnv.CLIENT_ID,
     spotifyClientSecret: rawEnv.CLIENT_SECRET,
-    frontendUrl: rawEnv.FRONTEND_URL || 'https://regi-lpf-s2y.vercel.app',
+    frontendUrl,
+    allowedOrigins,
     databaseUrl: rawEnv.DATABASE_URL,
     redisUrl: rawEnv.REDIS_URL,
     tokenEncryptionKey: rawEnv.TOKEN_ENCRYPTION_KEY,
