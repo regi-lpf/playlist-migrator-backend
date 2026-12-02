@@ -68,7 +68,8 @@ if (isMain) {
       config,
       jobsRepo,
       migrationQueue,
-      connection: workerConnection
+      connection: workerConnection,
+      redis: redisConnection
     });
   }
 

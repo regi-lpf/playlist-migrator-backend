@@ -10,6 +10,8 @@ import {
 } from '../src/services/spotify.js';
 import {
   parseYouTubePlaylistId,
+  sanitizePlaylistTitle,
+  createYouTubePlaylist,
   insertVideo
 } from '../src/services/youtube.js';
 import { createApp } from '../server.js';
@@ -175,6 +177,63 @@ test('youtube service parses playlist IDs and retries 409 errors only', async ()
     }
   };
   await assert.rejects(() => insertVideo(fatalYoutube, 'PL1', 'VID1', 5, async () => { }), /Quota Exceeded/);
+});
+
+test('sanitizePlaylistTitle cleans titles and createYouTubePlaylist applies it; insertVideo retries 503 and response.status 409', async () => {
+  assert.equal(sanitizePlaylistTitle('<3 Mix >'), '3 Mix');
+  assert.equal(sanitizePlaylistTitle(''), 'Migrated Spotify Playlist');
+  assert.equal(sanitizePlaylistTitle('  <>\r\n\t '), 'Migrated Spotify Playlist');
+  assert.equal(sanitizePlaylistTitle('Road\r\n\tTrip'), 'Road Trip');
+
+  const longTitle = 'x'.repeat(180);
+  const sanitizedLong = sanitizePlaylistTitle(longTitle);
+  assert.equal(sanitizedLong.length, 150);
+  assert.equal(sanitizedLong, 'x'.repeat(150));
+
+  let capturedTitle = null;
+  const createdId = await createYouTubePlaylist(
+    {
+      playlists: {
+        insert: async ({ requestBody }) => {
+          capturedTitle = requestBody.snippet.title;
+          return { data: { id: 'PL_SANITIZED' } };
+        }
+      }
+    },
+    '<3 Mix >'
+  );
+  assert.equal(createdId, 'PL_SANITIZED');
+  assert.equal(capturedTitle, '3 Mix');
+
+  let attempts = 0;
+  const retryDelays = [];
+  await insertVideo(
+    {
+      playlistItems: {
+        insert: async () => {
+          attempts += 1;
+          if (attempts === 1) {
+            const err = new Error('Service Unavailable');
+            err.status = 503;
+            throw err;
+          }
+          if (attempts === 2) {
+            const err = new Error('Conflict');
+            err.response = { status: 409 };
+            throw err;
+          }
+        }
+      }
+    },
+    'PL1',
+    'VID1',
+    5,
+    async (ms) => {
+      retryDelays.push(ms);
+    }
+  );
+  assert.equal(attempts, 3);
+  assert.deepEqual(retryDelays, [1000, 1000]);
 });
 
 test('auth routes handle check-auth and oauth2callback safely', async () => {

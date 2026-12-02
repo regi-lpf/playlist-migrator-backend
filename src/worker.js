@@ -13,7 +13,7 @@ import {
 } from './queue/migrationQueue.js';
 import { decryptToken } from './services/crypto.js';
 import { createYouTubeClient } from './services/googleAuth.js';
-import { isQuotaExceededError, getNextMidnightPacificDate } from './services/quota.js';
+import { isQuotaExceededError, getNextMidnightPacificDate, createQuotaTracker } from './services/quota.js';
 import {
   delay,
   createYouTubePlaylist,
@@ -106,7 +106,8 @@ export async function processMigrationJob(jobId, deps = {}) {
     searchVideos,
     searchVideosFn = searchVideos || s2yQuery.searchDetailed || s2yQuery.search,
     delayFn = delay,
-    nowFn = () => new Date()
+    nowFn = () => new Date(),
+    quotaTracker = deps.quotaTracker || createQuotaTracker(deps.redis || null)
   } = deps;
 
   const job = await jobsRepo.getJobById(jobId);
@@ -128,18 +129,24 @@ export async function processMigrationJob(jobId, deps = {}) {
 
     await jobsRepo.setJobRunning(jobId);
 
-    let unitsUsed = 0;
     let youtubePlaylistId = job.youtubePlaylistId;
     let existingIds;
 
     if (!youtubePlaylistId) {
+      if (!(await quotaTracker.canSpend(PLAYLIST_INSERT_UNITS, config?.dailyQuotaLimit, nowFn()))) {
+        await pauseAndScheduleResume();
+        return;
+      }
       youtubePlaylistId = await createYouTubePlaylistFn(youtube, job.playlistName);
-      unitsUsed += PLAYLIST_INSERT_UNITS;
+      await quotaTracker.recordSpend(PLAYLIST_INSERT_UNITS, nowFn());
       await jobsRepo.setYoutubePlaylistId(jobId, youtubePlaylistId);
       existingIds = new Set();
     } else {
-      existingIds = await listPlaylistVideoIdsFn(youtube, youtubePlaylistId);
-      unitsUsed += PLAYLIST_ITEMS_LIST_UNITS;
+      existingIds = await listPlaylistVideoIdsFn(youtube, youtubePlaylistId, {
+        onPage: async () => {
+          await quotaTracker.recordSpend(PLAYLIST_ITEMS_LIST_UNITS, nowFn());
+        }
+      });
     }
 
     while (true) {
@@ -172,16 +179,13 @@ export async function processMigrationJob(jobId, deps = {}) {
             continue;
           }
 
-          if (
-            config?.dailyQuotaLimit > 0 &&
-            unitsUsed + PLAYLIST_ITEMS_INSERT_UNITS > config.dailyQuotaLimit
-          ) {
+          if (!(await quotaTracker.canSpend(PLAYLIST_ITEMS_INSERT_UNITS, config?.dailyQuotaLimit, nowFn()))) {
             await pauseAndScheduleResume();
             return;
           }
 
           await insertVideoFn(youtube, youtubePlaylistId, videoId);
-          unitsUsed += PLAYLIST_ITEMS_INSERT_UNITS;
+          await quotaTracker.recordSpend(PLAYLIST_ITEMS_INSERT_UNITS, nowFn());
           existingIds.add(videoId);
           await jobsRepo.markTrackStatus(jobId, track.id, {
             status: 'inserted',
@@ -226,10 +230,11 @@ export async function processMigrationJob(jobId, deps = {}) {
 export function startMigrationWorker(deps = {}) {
   const config = deps.config || getEnvConfig();
   const connection = deps.connection || createRedisConnection(config.redisUrl);
+  const quotaTracker = deps.quotaTracker || createQuotaTracker(deps.redis || null);
 
   const worker = new Worker(
     MIGRATION_QUEUE_NAME,
-    async (bullJob) => processMigrationJob(bullJob.data.jobId, deps),
+    async (bullJob) => processMigrationJob(bullJob.data.jobId, { ...deps, quotaTracker }),
     {
       connection,
       concurrency: 1
@@ -262,7 +267,8 @@ if (isMain) {
     config,
     jobsRepo,
     migrationQueue,
-    connection: workerConnection
+    connection: workerConnection,
+    redis: queueConnection
   });
   console.log('Migration worker started');
 }
