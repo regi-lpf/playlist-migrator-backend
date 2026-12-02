@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { getEnvConfig } from '../config/env.js';
 import { createYouTubeClient } from '../services/googleAuth.js';
 import { encryptToken } from '../services/crypto.js';
+import { extractRequestAuth } from '../services/authSession.js';
 import { enqueueMigrationJob } from '../queue/migrationQueue.js';
 import {
   parseSpotifyPlaylistId,
@@ -33,12 +34,15 @@ export function createMigrateRouter({
   const router = Router();
 
   router.post('/migrate/spotify-to-youtube', async (req, res) => {
-    const { spotifyUrl, youtubeUrl } = req.body;
-    const userAccessToken = req.cookies.accessToken;
-    const userRefreshToken = req.cookies.refreshToken;
+    const { spotifyUrl, youtubeUrl } = req.body || {};
+    const auth = extractRequestAuth(req, config);
 
-    if (!spotifyUrl || !userAccessToken || !userRefreshToken) {
-      return res.status(400).json({ error: 'Spotify URL and YouTube tokens (via cookies) are required' });
+    if (!spotifyUrl || typeof spotifyUrl !== 'string' || !spotifyUrl.trim()) {
+      return res.status(400).json({ error: 'Spotify URL is required' });
+    }
+
+    if (!auth?.refreshToken) {
+      return res.status(401).json({ error: 'YouTube authentication required' });
     }
 
     const playlistId = parseSpotifyPlaylistId(spotifyUrl);
@@ -55,7 +59,7 @@ export function createMigrateRouter({
     }
 
     const youtube = createYouTubeClientFn(
-      { accessToken: userAccessToken, refreshToken: userRefreshToken },
+      { accessToken: auth.accessToken, refreshToken: auth.refreshToken },
       config
     );
 
@@ -85,7 +89,7 @@ export function createMigrateRouter({
       ]);
 
       const encryptedRefreshToken = encryptTokenFn(
-        userRefreshToken,
+        auth.refreshToken,
         config.tokenEncryptionKey
       );
 
