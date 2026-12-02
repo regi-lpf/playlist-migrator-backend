@@ -8,10 +8,12 @@ import { createJobsRepository } from './db/jobsRepository.js';
 import {
   MIGRATION_QUEUE_NAME,
   createRedisConnection,
-  createMigrationQueue
+  createMigrationQueue,
+  enqueueMigrationJob
 } from './queue/migrationQueue.js';
 import { decryptToken } from './services/crypto.js';
 import { createYouTubeClient } from './services/googleAuth.js';
+import { isQuotaExceededError, getNextMidnightPacificDate } from './services/quota.js';
 import {
   delay,
   createYouTubePlaylist,
@@ -20,6 +22,9 @@ import {
 } from './services/youtube.js';
 
 const DURATION_TOLERANCE_SEC = 15;
+const PLAYLIST_INSERT_UNITS = 50;
+const PLAYLIST_ITEMS_LIST_UNITS = 1;
+const PLAYLIST_ITEMS_INSERT_UNITS = 50;
 
 /**
  * Choose the best matching YouTube video ID from search results.
@@ -65,7 +70,7 @@ function pickBestVideoId(results, durationMs) {
 }
 
 /**
- * Process a playlist migration job resumable across batches and restarts.
+ * Process a playlist migration job resumable across batches, restarts, and daily quota resets.
  * @param {string} jobId
  * @param {object} deps
  */
@@ -73,6 +78,9 @@ export async function processMigrationJob(jobId, deps = {}) {
   const {
     config = getEnvConfig(),
     jobsRepo,
+    migrationQueue,
+    enqueueMigrationJob: enqueueMigrationJobDep,
+    enqueueMigrationJobFn = enqueueMigrationJobDep || enqueueMigrationJob,
     decryptToken: decryptTokenDep,
     decryptTokenFn = decryptTokenDep || decryptToken,
     createYouTubeClient: createYouTubeClientDep,
@@ -85,7 +93,8 @@ export async function processMigrationJob(jobId, deps = {}) {
     insertVideoFn = insertVideoDep || insertVideo,
     searchVideos,
     searchVideosFn = searchVideos || s2yQuery.searchDetailed || s2yQuery.search,
-    delayFn = delay
+    delayFn = delay,
+    nowFn = () => new Date()
   } = deps;
 
   const job = await jobsRepo.getJobById(jobId);
@@ -98,15 +107,42 @@ export async function processMigrationJob(jobId, deps = {}) {
 
   await jobsRepo.setJobRunning(jobId);
 
+  const pauseAndScheduleResume = async () => {
+    const currentNow = nowFn();
+    const resumeAt = getNextMidnightPacificDate(currentNow);
+    await jobsRepo.pauseJobForQuota(jobId, resumeAt);
+    const delayMs = Math.max(1000, resumeAt.getTime() - currentNow.getTime());
+    await enqueueMigrationJobFn(migrationQueue, jobId, delayMs);
+  };
+
+  let unitsUsed = 0;
   let youtubePlaylistId = job.youtubePlaylistId;
   let existingIds;
 
   if (!youtubePlaylistId) {
-    youtubePlaylistId = await createYouTubePlaylistFn(youtube, job.playlistName);
-    await jobsRepo.setYoutubePlaylistId(jobId, youtubePlaylistId);
-    existingIds = new Set();
+    try {
+      youtubePlaylistId = await createYouTubePlaylistFn(youtube, job.playlistName);
+      unitsUsed += PLAYLIST_INSERT_UNITS;
+      await jobsRepo.setYoutubePlaylistId(jobId, youtubePlaylistId);
+      existingIds = new Set();
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        await pauseAndScheduleResume();
+        return;
+      }
+      throw err;
+    }
   } else {
-    existingIds = await listPlaylistVideoIdsFn(youtube, youtubePlaylistId);
+    try {
+      existingIds = await listPlaylistVideoIdsFn(youtube, youtubePlaylistId);
+      unitsUsed += PLAYLIST_ITEMS_LIST_UNITS;
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        await pauseAndScheduleResume();
+        return;
+      }
+      throw err;
+    }
   }
 
   while (true) {
@@ -139,7 +175,16 @@ export async function processMigrationJob(jobId, deps = {}) {
           continue;
         }
 
+        if (
+          config?.dailyQuotaLimit > 0 &&
+          unitsUsed + PLAYLIST_ITEMS_INSERT_UNITS > config.dailyQuotaLimit
+        ) {
+          await pauseAndScheduleResume();
+          return;
+        }
+
         await insertVideoFn(youtube, youtubePlaylistId, videoId);
+        unitsUsed += PLAYLIST_ITEMS_INSERT_UNITS;
         existingIds.add(videoId);
         await jobsRepo.markTrackStatus(jobId, track.id, {
           status: 'inserted',
@@ -147,6 +192,10 @@ export async function processMigrationJob(jobId, deps = {}) {
         });
         await delayFn(300);
       } catch (err) {
+        if (isQuotaExceededError(err)) {
+          await pauseAndScheduleResume();
+          return;
+        }
         console.error(`Error processing track ${track.id} for job ${jobId}:`, err);
         await jobsRepo.markTrackStatus(jobId, track.id, {
           status: 'failed',
