@@ -30,7 +30,7 @@ function startTestServer(app) {
 test('validateEnv throws listing all missing keys and passes when all required vars exist', () => {
   assert.throws(
     () => validateEnv({ GOOGLE_CLIENT_ID: 'gid', CLIENT_ID: 'cid' }),
-    /Missing required environment variables: GOOGLE_CLIENT_SECRET, GOOGLE_REDIRECT_URI, CLIENT_SECRET/
+    /Missing required environment variables: GOOGLE_CLIENT_SECRET, GOOGLE_REDIRECT_URI, CLIENT_SECRET, DATABASE_URL, TOKEN_ENCRYPTION_KEY/
   );
 
   assert.doesNotThrow(() =>
@@ -39,7 +39,9 @@ test('validateEnv throws listing all missing keys and passes when all required v
       GOOGLE_CLIENT_SECRET: 'gsec',
       GOOGLE_REDIRECT_URI: 'http://localhost:3000/oauth2callback',
       CLIENT_ID: 'sid',
-      CLIENT_SECRET: 'ssec'
+      CLIENT_SECRET: 'ssec',
+      DATABASE_URL: 'postgresql://s2y:s2y_dev_password@localhost:5432/s2y',
+      TOKEN_ENCRYPTION_KEY: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
     })
   );
 });
@@ -56,11 +58,15 @@ test('getEnvConfig returns defaults and overrides', () => {
     GOOGLE_CLIENT_SECRET: 'gsec',
     GOOGLE_REDIRECT_URI: 'http://localhost:8080/oauth2callback',
     CLIENT_ID: 'sid',
-    CLIENT_SECRET: 'ssec'
+    CLIENT_SECRET: 'ssec',
+    DATABASE_URL: 'postgresql://user:pass@localhost:5432/db',
+    TOKEN_ENCRYPTION_KEY: 'secret-key'
   });
   assert.equal(custom.port, 8080);
   assert.equal(custom.frontendUrl, 'http://localhost:5173');
   assert.equal(custom.spotifyClientId, 'sid');
+  assert.equal(custom.databaseUrl, 'postgresql://user:pass@localhost:5432/db');
+  assert.equal(custom.tokenEncryptionKey, 'secret-key');
 });
 
 test('spotify service parses IDs, fetches token/name, paginates, and filters null/local tracks', async () => {

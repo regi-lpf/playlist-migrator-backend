@@ -7,7 +7,7 @@
   "scripts": {
     "start": "node server.js",
     "dev": "nodemon server.js",
-    "check": "node --check server.js src/config/env.js src/services/googleAuth.js src/services/spotify.js src/services/youtube.js src/routes/auth.js src/routes/migrate.js",
+    "check": "node --check server.js src/config/env.js src/services/googleAuth.js src/services/spotify.js src/services/youtube.js src/services/crypto.js src/routes/auth.js src/routes/migrate.js src/db/schema.js src/db/index.js src/db/jobsRepository.js",
     "test": "node --test",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate"
