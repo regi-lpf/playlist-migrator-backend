@@ -7,7 +7,9 @@ export const REQUIRED_ENV_VARS = [
   'GOOGLE_CLIENT_SECRET',
   'GOOGLE_REDIRECT_URI',
   'CLIENT_ID',
-  'CLIENT_SECRET'
+  'CLIENT_SECRET',
+  'DATABASE_URL',
+  'TOKEN_ENCRYPTION_KEY'
 ];
 
 /**
@@ -33,6 +35,8 @@ export function getEnvConfig(rawEnv = process.env) {
     googleRedirectUri: rawEnv.GOOGLE_REDIRECT_URI,
     spotifyClientId: rawEnv.CLIENT_ID,
     spotifyClientSecret: rawEnv.CLIENT_SECRET,
-    frontendUrl: rawEnv.FRONTEND_URL || 'https://regilpf-s2y.vercel.app'
+    frontendUrl: rawEnv.FRONTEND_URL || 'https://regilpf-s2y.vercel.app',
+    databaseUrl: rawEnv.DATABASE_URL,
+    tokenEncryptionKey: rawEnv.TOKEN_ENCRYPTION_KEY
   };
 }
