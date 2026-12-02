@@ -7,6 +7,7 @@ import { getEnvConfig, validateEnv } from './src/config/env.js';
 import { createDb } from './src/db/index.js';
 import { createJobsRepository } from './src/db/jobsRepository.js';
 import { createRedisConnection, createMigrationQueue } from './src/queue/migrationQueue.js';
+import { startMigrationWorker } from './src/worker.js';
 import { createHealthRouter } from './src/routes/health.js';
 import { createAuthRouter } from './src/routes/auth.js';
 import { createMigrateRouter } from './src/routes/migrate.js';
@@ -46,6 +47,17 @@ if (isMain) {
   const migrationQueue = createMigrationQueue(redisConnection);
 
   const app = createApp({ config, pool, db, jobsRepo, migrationQueue });
+
+  if (config.runWorker) {
+    const workerConnection = createRedisConnection(config.redisUrl);
+    startMigrationWorker({
+      config,
+      jobsRepo,
+      migrationQueue,
+      connection: workerConnection
+    });
+  }
+
   app.listen(config.port, () => {
     console.log(`Servidor rodando em ${config.port}`);
   });

@@ -88,3 +88,35 @@ export async function insertVideo(youtube, playlistId, videoId, retries = 5, del
     throw error;
   }
 }
+
+/**
+ * List all existing video IDs in a YouTube playlist by paginating playlistItems.list.
+ * @param {import('googleapis').youtube_v3.Youtube} youtube
+ * @param {string} playlistId
+ * @returns {Promise<Set<string>>}
+ */
+export async function listPlaylistVideoIds(youtube, playlistId) {
+  const videoIds = new Set();
+  let pageToken;
+
+  do {
+    const response = await youtube.playlistItems.list({
+      part: 'contentDetails',
+      playlistId,
+      maxResults: 50,
+      ...(pageToken ? { pageToken } : {})
+    });
+
+    const items = response.data?.items || [];
+    for (const item of items) {
+      const videoId = item?.contentDetails?.videoId;
+      if (videoId) {
+        videoIds.add(videoId);
+      }
+    }
+
+    pageToken = response.data?.nextPageToken;
+  } while (pageToken);
+
+  return videoIds;
+}
