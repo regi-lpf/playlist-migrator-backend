@@ -30,7 +30,7 @@ function startTestServer(app) {
 test('validateEnv throws listing all missing keys and passes when all required vars exist', () => {
   assert.throws(
     () => validateEnv({ GOOGLE_CLIENT_ID: 'gid', CLIENT_ID: 'cid' }),
-    /Missing required environment variables: GOOGLE_CLIENT_SECRET, GOOGLE_REDIRECT_URI, CLIENT_SECRET, DATABASE_URL, TOKEN_ENCRYPTION_KEY/
+    /Missing required environment variables: GOOGLE_CLIENT_SECRET, GOOGLE_REDIRECT_URI, CLIENT_SECRET, DATABASE_URL, REDIS_URL, TOKEN_ENCRYPTION_KEY/
   );
 
   assert.doesNotThrow(() =>
@@ -41,6 +41,7 @@ test('validateEnv throws listing all missing keys and passes when all required v
       CLIENT_ID: 'sid',
       CLIENT_SECRET: 'ssec',
       DATABASE_URL: 'postgresql://s2y:s2y_dev_password@localhost:5432/s2y',
+      REDIS_URL: 'redis://localhost:6379',
       TOKEN_ENCRYPTION_KEY: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
     })
   );
@@ -50,6 +51,8 @@ test('getEnvConfig returns defaults and overrides', () => {
   const defaults = getEnvConfig({});
   assert.equal(defaults.port, 3000);
   assert.equal(defaults.frontendUrl, 'https://regilpf-s2y.vercel.app');
+  assert.equal(defaults.runWorker, true);
+  assert.equal(defaults.dailyQuotaLimit, 9500);
 
   const custom = getEnvConfig({
     PORT: '8080',
@@ -60,13 +63,19 @@ test('getEnvConfig returns defaults and overrides', () => {
     CLIENT_ID: 'sid',
     CLIENT_SECRET: 'ssec',
     DATABASE_URL: 'postgresql://user:pass@localhost:5432/db',
-    TOKEN_ENCRYPTION_KEY: 'secret-key'
+    REDIS_URL: 'rediss://default:pass@upstash.io:6379',
+    TOKEN_ENCRYPTION_KEY: 'secret-key',
+    RUN_WORKER: 'false',
+    YOUTUBE_DAILY_QUOTA_LIMIT: '8000'
   });
   assert.equal(custom.port, 8080);
   assert.equal(custom.frontendUrl, 'http://localhost:5173');
   assert.equal(custom.spotifyClientId, 'sid');
   assert.equal(custom.databaseUrl, 'postgresql://user:pass@localhost:5432/db');
+  assert.equal(custom.redisUrl, 'rediss://default:pass@upstash.io:6379');
   assert.equal(custom.tokenEncryptionKey, 'secret-key');
+  assert.equal(custom.runWorker, false);
+  assert.equal(custom.dailyQuotaLimit, 8000);
 });
 
 test('spotify service parses IDs, fetches token/name, paginates, and filters null/local tracks', async () => {
@@ -215,18 +224,30 @@ test('auth routes handle check-auth and oauth2callback safely', async () => {
   }
 });
 
-test('migrate route validates URLs without locking user and migrates tracks with mocks', async () => {
-  const userQueues = new Map();
-  const insertedVideos = [];
+test('migrate route validates URLs and enqueues async migration job returning 202', async () => {
+  const createdJobs = [];
+  const enqueuedJobs = [];
 
   const app = createApp({
     config: {
       port: 0,
       frontendUrl: 'https://frontend.example',
       spotifyClientId: 'sid',
-      spotifyClientSecret: 'ssec'
+      spotifyClientSecret: 'ssec',
+      tokenEncryptionKey: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
     },
-    userQueues,
+    jobsRepo: {
+      findActiveJobForUser: async () => null,
+      createJobWithTracks: async (payload) => {
+        createdJobs.push(payload);
+        return { id: '11111111-1111-4111-8111-111111111111', status: 'queued' };
+      }
+    },
+    migrationQueue: {
+      add: async (name, data, opts) => {
+        enqueuedJobs.push({ name, data, opts });
+      }
+    },
     createYouTubeClient: () => ({ mocked: true }),
     getAuthenticatedUserId: async () => 'channel_1',
     getSpotifyToken: async () => 'sp_tok',
@@ -234,16 +255,7 @@ test('migrate route validates URLs without locking user and migrates tracks with
     getSpotifyTracks: async () => [
       { artist: 'Artist 1', track: 'Track 1', durationMs: 120000 },
       { artist: 'Missing', track: 'Song', durationMs: 100000 }
-    ],
-    searchVideos: async (q) => (q.includes('Track 1') ? ['vid_0000001'] : []),
-    createYouTubePlaylist: async (_yt, title) => {
-      assert.equal(title, 'My Migrated Playlist');
-      return 'PL_NEW_123';
-    },
-    insertVideo: async (_yt, playlistId, videoId) => {
-      insertedVideos.push({ playlistId, videoId });
-    },
-    delayFn: async () => {}
+    ]
   });
 
   const server = await startTestServer(app);
@@ -257,7 +269,7 @@ test('migrate route validates URLs without locking user and migrates tracks with
       body: JSON.stringify({ spotifyUrl: 'https://example.com/not-a-playlist' })
     });
     assert.equal(invalidRes.status, 400);
-    assert.equal(userQueues.has('channel_1'), false);
+    assert.equal(createdJobs.length, 0);
 
     const okRes = await fetch(`${server.baseUrl}/migrate/spotify-to-youtube`, {
       method: 'POST',
@@ -267,11 +279,18 @@ test('migrate route validates URLs without locking user and migrates tracks with
       },
       body: JSON.stringify({ spotifyUrl: 'https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M' })
     });
-    assert.equal(okRes.status, 200);
+    assert.equal(okRes.status, 202);
     const body = await okRes.json();
-    assert.equal(body.youtubePlaylistUrl, 'https://www.youtube.com/playlist?list=PL_NEW_123');
-    assert.deepEqual(insertedVideos, [{ playlistId: 'PL_NEW_123', videoId: 'vid_0000001' }]);
-    assert.deepEqual(userQueues.get('channel_1'), { pending: false });
+    assert.deepEqual(body, {
+      jobId: '11111111-1111-4111-8111-111111111111',
+      status: 'queued',
+      totalTracks: 2
+    });
+    assert.equal(createdJobs.length, 1);
+    assert.equal(createdJobs[0].playlistName, 'My Migrated Playlist');
+    assert.notEqual(createdJobs[0].encryptedRefreshToken, 'rt');
+    assert.equal(enqueuedJobs.length, 1);
+    assert.equal(enqueuedJobs[0].data.jobId, '11111111-1111-4111-8111-111111111111');
   } finally {
     await server.close();
   }

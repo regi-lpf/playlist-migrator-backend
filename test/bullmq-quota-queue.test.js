@@ -1,0 +1,458 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { createApp } from '../server.js';
+import { encryptToken } from '../src/services/crypto.js';
+import { listPlaylistVideoIds } from '../src/services/youtube.js';
+import { isQuotaExceededError, getNextMidnightPacificDate } from '../src/services/quota.js';
+import { enqueueMigrationJob } from '../src/queue/migrationQueue.js';
+import { processMigrationJob } from '../src/worker.js';
+
+const TEST_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
+function startTestServer(app) {
+  return new Promise((resolve) => {
+    const server = http.createServer(app);
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      resolve({
+        baseUrl: `http://127.0.0.1:${port}`,
+        close: () => new Promise((done) => server.close(done))
+      });
+    });
+  });
+}
+
+function createInMemoryJobsRepo(initialJob, initialTracks) {
+  const job = { ...initialJob };
+  const tracks = initialTracks.map((t) => ({ ...t }));
+
+  return {
+    job,
+    tracks,
+    async getJobById(jobId) {
+      return job.id === jobId ? { ...job } : null;
+    },
+    async setJobRunning(jobId) {
+      assert.equal(jobId, job.id);
+      job.status = 'running';
+      return { ...job };
+    },
+    async setYoutubePlaylistId(jobId, youtubePlaylistId) {
+      assert.equal(jobId, job.id);
+      job.youtubePlaylistId = youtubePlaylistId;
+      return { ...job };
+    },
+    async getNextPendingTracks(jobId, limit = 50) {
+      assert.equal(jobId, job.id);
+      return tracks
+        .filter((t) => t.status === 'pending')
+        .sort((a, b) => a.position - b.position)
+        .slice(0, limit)
+        .map((t) => ({ ...t }));
+    },
+    async markTrackStatus(jobId, trackId, { status, youtubeVideoId = null, errorMessage = null }) {
+      assert.equal(jobId, job.id);
+      const track = tracks.find((t) => t.id === trackId);
+      assert.ok(track);
+      track.status = status;
+      track.youtubeVideoId = youtubeVideoId;
+      track.errorMessage = errorMessage;
+      if (status === 'inserted') job.insertedCount += 1;
+      if (status === 'failed' || status === 'not_found') job.failedCount += 1;
+      return { ...track };
+    },
+    async pauseJobForQuota(jobId, resumeAfterDate) {
+      assert.equal(jobId, job.id);
+      job.status = 'paused_quota';
+      job.resumeAfter = resumeAfterDate;
+      return { ...job };
+    },
+    async completeJob(jobId) {
+      assert.equal(jobId, job.id);
+      job.status = 'completed';
+      job.encryptedRefreshToken = null;
+      job.resumeAfter = null;
+      return { ...job };
+    }
+  };
+}
+
+test('GET /health returns 200 ok', async () => {
+  const app = createApp({ config: { frontendUrl: 'https://frontend.example' } });
+  const server = await startTestServer(app);
+  try {
+    const res = await fetch(`${server.baseUrl}/health`);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { status: 'ok' });
+  } finally {
+    await server.close();
+  }
+});
+
+test('GET /jobs/:jobId validates UUID, handles 404, and returns 200 status payload', async () => {
+  const validJobId = '11111111-1111-4111-8111-111111111111';
+  const missingJobId = '22222222-2222-4222-8222-222222222222';
+  const expectedStatus = {
+    jobId: validJobId,
+    status: 'running',
+    playlistName: 'Roadtrip',
+    totalTracks: 10,
+    insertedCount: 4,
+    failedCount: 1,
+    youtubePlaylistUrl: 'https://www.youtube.com/playlist?list=PL_123',
+    resumeAfter: null,
+    failedTracks: [
+      { position: 2, artist: 'Artist', trackName: 'Missing', status: 'not_found', errorMessage: 'No match' }
+    ]
+  };
+
+  const app = createApp({
+    config: { frontendUrl: 'https://frontend.example' },
+    jobsRepo: {
+      getJobStatus: async (id) => (id === validJobId ? expectedStatus : null)
+    }
+  });
+
+  const server = await startTestServer(app);
+  try {
+    const invalidRes = await fetch(`${server.baseUrl}/jobs/not-a-uuid`);
+    assert.equal(invalidRes.status, 400);
+    assert.deepEqual(await invalidRes.json(), { error: 'Invalid job ID' });
+
+    const missingRes = await fetch(`${server.baseUrl}/jobs/${missingJobId}`);
+    assert.equal(missingRes.status, 404);
+    assert.deepEqual(await missingRes.json(), { error: 'Job not found' });
+
+    const okRes = await fetch(`${server.baseUrl}/jobs/${validJobId}`);
+    assert.equal(okRes.status, 200);
+    assert.deepEqual(await okRes.json(), expectedStatus);
+  } finally {
+    await server.close();
+  }
+});
+
+test('POST /migrate/spotify-to-youtube enqueues job (202) and blocks concurrent user job (429)', async () => {
+  const activeJobId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const newJobId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  let hasActive = false;
+  const enqueued = [];
+
+  const app = createApp({
+    config: {
+      frontendUrl: 'https://frontend.example',
+      spotifyClientId: 'sid',
+      spotifyClientSecret: 'ssec',
+      tokenEncryptionKey: TEST_KEY
+    },
+    jobsRepo: {
+      findActiveJobForUser: async () => (hasActive ? { id: activeJobId, status: 'running' } : null),
+      createJobWithTracks: async (input) => {
+        assert.equal(input.youtubePlaylistId, 'PL_EXISTING');
+        assert.equal(input.playlistName, 'Existing Target Playlist');
+        assert.equal(input.tracks.length, 1);
+        return { id: newJobId, status: 'queued' };
+      }
+    },
+    migrationQueue: {
+      add: async (name, data, opts) => {
+        enqueued.push({ name, data, opts });
+      }
+    },
+    createYouTubeClient: () => ({}),
+    getAuthenticatedUserId: async () => 'yt_user_1',
+    getSpotifyToken: async () => 'sp_tok',
+    getSpotifyPlaylistName: async () => 'Existing Target Playlist',
+    getSpotifyTracks: async () => [{ artist: 'A', track: 'T', durationMs: 200000 }]
+  });
+
+  const server = await startTestServer(app);
+  try {
+    const firstRes = await fetch(`${server.baseUrl}/migrate/spotify-to-youtube`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: 'accessToken=at; refreshToken=rt_secret'
+      },
+      body: JSON.stringify({
+        spotifyUrl: 'https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M',
+        youtubeUrl: 'https://www.youtube.com/playlist?list=PL_EXISTING'
+      })
+    });
+    assert.equal(firstRes.status, 202);
+    assert.deepEqual(await firstRes.json(), {
+      jobId: newJobId,
+      status: 'queued',
+      totalTracks: 1
+    });
+    assert.equal(enqueued.length, 1);
+    assert.equal(enqueued[0].opts.jobId, newJobId);
+
+    hasActive = true;
+    const secondRes = await fetch(`${server.baseUrl}/migrate/spotify-to-youtube`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: 'accessToken=at; refreshToken=rt_secret'
+      },
+      body: JSON.stringify({
+        spotifyUrl: 'https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M'
+      })
+    });
+    assert.equal(secondRes.status, 429);
+    assert.deepEqual(await secondRes.json(), {
+      error: 'Migration already in progress for this user',
+      jobId: activeJobId
+    });
+  } finally {
+    await server.close();
+  }
+});
+
+test('enqueueMigrationJob uses unique resume jobId when delayed', async () => {
+  const calls = [];
+  const queue = {
+    add: async (name, data, opts) => {
+      calls.push({ name, data, opts });
+    }
+  };
+
+  await enqueueMigrationJob(queue, 'job-1');
+  assert.equal(calls[0].opts.jobId, 'job-1');
+  assert.equal(calls[0].opts.delay, undefined);
+  assert.equal(calls[0].opts.removeOnComplete, true);
+  assert.equal(calls[0].opts.removeOnFail, 100);
+
+  await enqueueMigrationJob(queue, 'job-1', 60000);
+  assert.match(calls[1].opts.jobId, /^job-1:resume:\d+$/);
+  assert.equal(calls[1].opts.delay, 60000);
+});
+
+test('listPlaylistVideoIds paginates all playlist items into a Set', async () => {
+  const pages = [];
+  const mockYoutube = {
+    playlistItems: {
+      list: async ({ pageToken }) => {
+        pages.push(pageToken || null);
+        if (!pageToken) {
+          return {
+            data: {
+              items: [
+                { contentDetails: { videoId: 'vid_1' } },
+                { contentDetails: { videoId: 'vid_2' } }
+              ],
+              nextPageToken: 'page_2'
+            }
+          };
+        }
+        return {
+          data: {
+            items: [{ contentDetails: { videoId: 'vid_3' } }],
+            nextPageToken: undefined
+          }
+        };
+      }
+    }
+  };
+
+  const ids = await listPlaylistVideoIds(mockYoutube, 'PL_123');
+  assert.deepEqual(pages, [null, 'page_2']);
+  assert.deepEqual([...ids], ['vid_1', 'vid_2', 'vid_3']);
+});
+
+test('processMigrationJob creates playlist, deduplicates, isolates errors, and wipes token on completion', async () => {
+  const jobId = '33333333-3333-4333-8333-333333333333';
+  const encryptedRefreshToken = encryptToken('user_refresh_token', TEST_KEY);
+  const repo = createInMemoryJobsRepo(
+    {
+      id: jobId,
+      youtubeUserId: 'yt_1',
+      spotifyPlaylistId: 'sp_1',
+      youtubePlaylistId: null,
+      playlistName: 'My Playlist',
+      status: 'queued',
+      encryptedRefreshToken,
+      totalTracks: 4,
+      insertedCount: 0,
+      failedCount: 0,
+      resumeAfter: null
+    },
+    [
+      { id: 1, jobId, position: 0, artist: 'Artist A', trackName: 'Song A', durationMs: 180000, status: 'pending' },
+      { id: 2, jobId, position: 1, artist: 'Artist A', trackName: 'Song A Dup', durationMs: 180000, status: 'pending' },
+      { id: 3, jobId, position: 2, artist: 'Missing', trackName: 'Unknown', durationMs: 200000, status: 'pending' },
+      { id: 4, jobId, position: 3, artist: 'Broken', trackName: 'Error Song', durationMs: 210000, status: 'pending' }
+    ]
+  );
+
+  const inserted = [];
+  let createdPlaylistCalls = 0;
+
+  await processMigrationJob(jobId, {
+    config: { tokenEncryptionKey: TEST_KEY, dailyQuotaLimit: 9500 },
+    jobsRepo: repo,
+    createYouTubeClient: ({ refreshToken }) => {
+      assert.equal(refreshToken, 'user_refresh_token');
+      return { mockedYt: true };
+    },
+    createYouTubePlaylist: async (_yt, name) => {
+      createdPlaylistCalls += 1;
+      assert.equal(name, 'My Playlist');
+      return 'PL_CREATED';
+    },
+    searchVideos: async (query) => {
+      if (query.includes('Song A')) {
+        return [
+          { videoId: 'vid_wrong_len', durationSec: 400 },
+          { videoId: 'vid_match_a', durationSec: 182 }
+        ];
+      }
+      if (query.includes('Unknown')) return [];
+      if (query.includes('Error Song')) return ['vid_broken'];
+      return [];
+    },
+    insertVideo: async (_yt, playlistId, videoId) => {
+      assert.equal(playlistId, 'PL_CREATED');
+      if (videoId === 'vid_broken') {
+        throw new Error('Video unavailable');
+      }
+      inserted.push(videoId);
+    },
+    delayFn: async () => {}
+  });
+
+  assert.equal(createdPlaylistCalls, 1);
+  assert.equal(repo.job.youtubePlaylistId, 'PL_CREATED');
+  assert.equal(repo.job.status, 'completed');
+  assert.equal(repo.job.encryptedRefreshToken, null);
+  assert.equal(repo.job.insertedCount, 1);
+  assert.equal(repo.job.failedCount, 2);
+  assert.deepEqual(inserted, ['vid_match_a']);
+  assert.deepEqual(
+    repo.tracks.map((t) => ({ id: t.id, status: t.status, videoId: t.youtubeVideoId })),
+    [
+      { id: 1, status: 'inserted', videoId: 'vid_match_a' },
+      { id: 2, status: 'skipped_duplicate', videoId: 'vid_match_a' },
+      { id: 3, status: 'not_found', videoId: null },
+      { id: 4, status: 'failed', videoId: 'vid_broken' }
+    ]
+  );
+});
+
+test('quota helpers detect 403 quotaExceeded and compute PST and PDT midnight PT', () => {
+  assert.equal(
+    isQuotaExceededError({ code: 403, errors: [{ reason: 'quotaExceeded' }] }),
+    true
+  );
+  assert.equal(
+    isQuotaExceededError({ response: { status: 403, data: { error: { errors: [{ reason: 'dailyLimitExceeded' }] } } } }),
+    true
+  );
+  assert.equal(
+    isQuotaExceededError({ status: 403, message: 'The request cannot be completed because you have exceeded your quota.' }),
+    true
+  );
+  assert.equal(isQuotaExceededError({ code: 409, message: 'Conflict' }), false);
+  assert.equal(isQuotaExceededError({ code: 403, message: 'Forbidden' }), false);
+
+  // PST (-08:00): 2026-01-15T20:00:00Z is 2026-01-15 12:00 PST -> next midnight PT is 2026-01-16T08:00:00Z + 30s
+  const pstNext = getNextMidnightPacificDate(new Date('2026-01-15T20:00:00.000Z'));
+  assert.equal(pstNext.toISOString(), '2026-01-16T08:00:30.000Z');
+
+  // PDT (-07:00): 2026-07-15T20:00:00Z is 2026-07-15 13:00 PDT -> next midnight PT is 2026-07-16T07:00:00Z + 30s
+  const pdtNext = getNextMidnightPacificDate(new Date('2026-07-15T20:00:00.000Z'));
+  assert.equal(pdtNext.toISOString(), '2026-07-16T07:00:30.000Z');
+
+  // Late UTC still in same Pacific day: 2026-01-16T03:00:00Z is 2026-01-15 19:00 PST -> next midnight is 2026-01-16T08:00:00Z
+  const lateUtcNext = getNextMidnightPacificDate(new Date('2026-01-16T03:00:00.000Z'), 0);
+  assert.equal(lateUtcNext.toISOString(), '2026-01-16T08:00:00.000Z');
+});
+
+test('processMigrationJob pauses mid-playlist on 403 quotaExceeded and resumes without duplicating', async () => {
+  const jobId = '44444444-4444-4444-8444-444444444444';
+  const encryptedRefreshToken = encryptToken('user_refresh_token', TEST_KEY);
+  const repo = createInMemoryJobsRepo(
+    {
+      id: jobId,
+      youtubeUserId: 'yt_1',
+      spotifyPlaylistId: 'sp_1',
+      youtubePlaylistId: null,
+      playlistName: 'Quota Playlist',
+      status: 'queued',
+      encryptedRefreshToken,
+      totalTracks: 3,
+      insertedCount: 0,
+      failedCount: 0,
+      resumeAfter: null
+    },
+    [
+      { id: 1, jobId, position: 0, artist: 'A1', trackName: 'S1', durationMs: 180000, status: 'pending' },
+      { id: 2, jobId, position: 1, artist: 'A2', trackName: 'S2', durationMs: 180000, status: 'pending' },
+      { id: 3, jobId, position: 2, artist: 'A3', trackName: 'S3', durationMs: 180000, status: 'pending' }
+    ]
+  );
+
+  const playlistVideos = new Set();
+  const scheduled = [];
+  let failSecondWithQuota = true;
+
+  const commonDeps = {
+    config: { tokenEncryptionKey: TEST_KEY, dailyQuotaLimit: 9500 },
+    jobsRepo: repo,
+    migrationQueue: {
+      add: async (_name, data, opts) => {
+        scheduled.push({ data, opts });
+      }
+    },
+    createYouTubeClient: () => ({}),
+    createYouTubePlaylist: async () => 'PL_QUOTA_1',
+    listPlaylistVideoIds: async (_yt, playlistId) => {
+      assert.equal(playlistId, 'PL_QUOTA_1');
+      return new Set(playlistVideos);
+    },
+    searchVideos: async (q) => {
+      if (q.includes('S1')) return ['vid_1'];
+      if (q.includes('S2')) return ['vid_2'];
+      if (q.includes('S3')) return ['vid_3'];
+      return [];
+    },
+    insertVideo: async (_yt, _playlistId, videoId) => {
+      if (videoId === 'vid_2' && failSecondWithQuota) {
+        const err = new Error('Quota exceeded');
+        err.code = 403;
+        err.errors = [{ reason: 'quotaExceeded' }];
+        throw err;
+      }
+      assert.equal(playlistVideos.has(videoId), false, `Duplicate insert attempted for ${videoId}`);
+      playlistVideos.add(videoId);
+    },
+    delayFn: async () => {},
+    nowFn: () => new Date('2026-07-15T20:00:00.000Z')
+  };
+
+  // First run: inserts track 1, hits 403 on track 2, pauses cleanly
+  await processMigrationJob(jobId, commonDeps);
+
+  assert.equal(repo.job.status, 'paused_quota');
+  assert.equal(repo.job.youtubePlaylistId, 'PL_QUOTA_1');
+  assert.equal(repo.job.resumeAfter.toISOString(), '2026-07-16T07:00:30.000Z');
+  assert.equal(repo.job.insertedCount, 1);
+  assert.equal(repo.job.failedCount, 0);
+  assert.equal(repo.tracks[0].status, 'inserted');
+  assert.equal(repo.tracks[1].status, 'pending');
+  assert.equal(repo.tracks[2].status, 'pending');
+  assert.equal(scheduled.length, 1);
+  assert.match(scheduled[0].opts.jobId, /^44444444-4444-4444-8444-444444444444:resume:\d+$/);
+  assert.equal(scheduled[0].opts.delay, 11 * 3600 * 1000 + 30 * 1000);
+
+  // Resume run: quota reset, resumes from track 2 without re-inserting track 1
+  failSecondWithQuota = false;
+  await processMigrationJob(jobId, commonDeps);
+
+  assert.equal(repo.job.status, 'completed');
+  assert.equal(repo.job.encryptedRefreshToken, null);
+  assert.equal(repo.job.resumeAfter, null);
+  assert.equal(repo.job.insertedCount, 3);
+  assert.equal(repo.job.failedCount, 0);
+  assert.deepEqual([...playlistVideos], ['vid_1', 'vid_2', 'vid_3']);
+});
