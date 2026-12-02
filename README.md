@@ -1,6 +1,6 @@
 # playlist-migrator-backend
 
-[![Vercel Deployment](https://img.shields.io/vercel/https/regilpf-s2y.vercel.app?style=for-the-badge&label=Frontend)](https://regilpf-s2y.vercel.app)
+[![Vercel Deployment](https://img.shields.io/vercel/https/regilpf-s2y.vercel.app?style=for-the-badge&label=Frontend)](https://regi-lpf-s2y.vercel.app)
 [![Render Deployment](https://img.shields.io/badge/Backend-Render-blue?style=for-the-badge)](https://playlist-migrator-backend.onrender.com)
 [![License](https://img.shields.io/github/license/regilpf/playlist-migrator-frontend?style=for-the-badge)](LICENSE)
 
@@ -37,7 +37,7 @@
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `PORT` | No | `3000` | HTTP server port |
-| `FRONTEND_URL` | No | `https://regilpf-s2y.vercel.app` | Allowed CORS origin and OAuth redirect target |
+| `FRONTEND_URL` | No | `https://regi-lpf-s2y.vercel.app` | Allowed CORS origin and OAuth redirect target |
 | `GOOGLE_CLIENT_ID` | Yes | — | Google OAuth 2.0 client ID |
 | `GOOGLE_CLIENT_SECRET` | Yes | — | Google OAuth 2.0 client secret |
 | `GOOGLE_REDIRECT_URI` | Yes | — | OAuth callback URL (e.g. `http://localhost:3000/oauth2callback`) |

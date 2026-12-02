@@ -50,7 +50,7 @@ test('validateEnv throws listing all missing keys and passes when all required v
 test('getEnvConfig returns defaults and overrides', () => {
   const defaults = getEnvConfig({});
   assert.equal(defaults.port, 3000);
-  assert.equal(defaults.frontendUrl, 'https://regilpf-s2y.vercel.app');
+  assert.equal(defaults.frontendUrl, 'https://regi-lpf-s2y.vercel.app');
   assert.equal(defaults.runWorker, true);
   assert.equal(defaults.dailyQuotaLimit, 9500);
 
@@ -174,7 +174,7 @@ test('youtube service parses playlist IDs and retries 409 errors only', async ()
       }
     }
   };
-  await assert.rejects(() => insertVideo(fatalYoutube, 'PL1', 'VID1', 5, async () => {}), /Quota Exceeded/);
+  await assert.rejects(() => insertVideo(fatalYoutube, 'PL1', 'VID1', 5, async () => { }), /Quota Exceeded/);
 });
 
 test('auth routes handle check-auth and oauth2callback safely', async () => {

@@ -36,7 +36,7 @@ export function getEnvConfig(rawEnv = process.env) {
     googleRedirectUri: rawEnv.GOOGLE_REDIRECT_URI,
     spotifyClientId: rawEnv.CLIENT_ID,
     spotifyClientSecret: rawEnv.CLIENT_SECRET,
-    frontendUrl: rawEnv.FRONTEND_URL || 'https://regilpf-s2y.vercel.app',
+    frontendUrl: rawEnv.FRONTEND_URL || 'https://regi-lpf-s2y.vercel.app',
     databaseUrl: rawEnv.DATABASE_URL,
     redisUrl: rawEnv.REDIS_URL,
     tokenEncryptionKey: rawEnv.TOKEN_ENCRYPTION_KEY,
