@@ -456,3 +456,10 @@ test('processMigrationJob pauses mid-playlist on 403 quotaExceeded and resumes w
   assert.equal(repo.job.failedCount, 0);
   assert.deepEqual([...playlistVideos], ['vid_1', 'vid_2', 'vid_3']);
 });
+
+test('@regi_lpf/s2y-query 1.1.0 exports both search and searchDetailed', async () => {
+  const s2yQuery = await import('@regi_lpf/s2y-query');
+  assert.equal(typeof s2yQuery.search, 'function');
+  assert.equal(typeof s2yQuery.searchDetailed, 'function');
+  assert.deepEqual(await s2yQuery.searchDetailed(''), []);
+});
